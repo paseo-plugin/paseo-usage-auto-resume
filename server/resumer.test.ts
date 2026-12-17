@@ -1,0 +1,4559 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, mock, test } from "node:test";
+import { diagnose } from "./diagnostics";
+import type { PaseoAgent } from "@getpaseo/client";
+import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
+import type { PluginHookEvents, PluginTurnOutcome } from "@getpaseo/plugin/server";
+import { CONTINUE_PROMPT, createResumer, type ResumerApi } from "./resumer";
+import { createJobStore, type JobStore } from "./store";
+import { pinOf } from "./test-pins";
+import { createHistoryStore, type HistoryStore } from "./history";
+import { DEFAULT_PROVIDER_SETTINGS, DEFAULT_RESUME_SETTINGS, type ProviderSettings, type ResumeSettings } from "../shared/settings";
+import { continuePrompt } from "../shared/prompt";
+import { unknownCheck, type SubscriptionCheck, type SubscriptionReader } from "./subscription";
+
+const START = new Date("2026-10-06T03:00:00.000Z");
+const MINUTE = 60_000;
+const CHATGPT_LIMIT = "You've hit your usage limit. Upgrade to Pro or try again in 2 hours.";
+const ANTHROPIC_LIMIT = "You've hit your limit · resets 3pm (Asia/Seoul)";
+const MAIN_EMAIL = "main@example.com";
+const SUB_EMAIL = "sub@example.com";
+
+let dir: string;
+let store: JobStore;
+let history: HistoryStore;
+let clock: Date;
+/** Each agent's timeline as its last turn left it, which a turn end reads back. */
+const turnTimelines = new Map<string, AgentTimelineItem[]>();
+/** Timeline rows read back with this time; any other row is older than every message time used here. */
+const rowTimes = new WeakMap<AgentTimelineItem, string>();
+const EARLY_ROW = "2026-10-06T00:00:00.000Z";
+/** A prompt Paseo recorded as it was submitted, so it carries the client's message ID. */
+const recordedPrompt = (timestamp: string, text = "Keep going"): AgentTimelineItem => {
+  const item: AgentTimelineItem = { type: "user_message", text, clientMessageId: `client-${timestamp}` };
+  rowTimes.set(item, timestamp);
+  return item;
+};
+/** A prompt Paseo rebuilt from the provider's history: no client message ID, and the rebuild's time. */
+const replayedPrompt = (timestamp: string, text = "Implement the feature"): AgentTimelineItem => {
+  const item: AgentTimelineItem = { type: "user_message", text };
+  rowTimes.set(item, timestamp);
+  return item;
+};
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), "usage-auto-resume-"));
+  store = createJobStore(join(dir, "jobs.json"));
+  history = createHistoryStore({ path: join(dir, "history.json"), now: () => clock });
+  clock = START;
+  turnTimelines.clear();
+});
+
+afterEach(async () => {
+  await rm(dir, { recursive: true, force: true });
+});
+
+const advance = (ms: number) => {
+  clock = new Date(clock.getTime() + ms);
+};
+
+/** Recorded results, oldest first, as "agent outcome/reason", with " (manual)" for Resume now's. */
+async function recorded(): Promise<string[]> {
+  return (await history.list()).reverse().map(({ agentId, outcome, reason, trigger }) =>
+    `${agentId} ${outcome}${reason ? `/${reason}` : ""}${trigger ? ` (${trigger})` : ""}`);
+}
+
+interface FakeOptions {
+  readSubscription?: SubscriptionReader;
+  timelines?: Record<string, AgentTimelineItem[]>;
+  /** How reading an agent's timeline fails: an error page, or a rejected request. */
+  timelineFailure?: "page" | "throw";
+  backgroundAgents?: string[];
+  /** Workspaces Paseo treats as background. */
+  backgroundWorkspaces?: string[];
+  /** Every workspace read fails, so only the agent's own flag decides. */
+  workspaceFailure?: boolean;
+  /** Runs while a workspace is being read, as a concurrent change would. */
+  duringWorkspaceRead?: () => Promise<void>;
+  /** Runs while a timeline is being read, as a concurrent change would. */
+  duringTimelineRead?: (agentId: string) => Promise<void>;
+  /** Runs while an agent snapshot is being refreshed, as a concurrent change would. */
+  duringAgentRefresh?: (agentId: string) => Promise<void>;
+  listError?: Error;
+  /** Thrown by an agent read, an agent send, a workspace read or a timeline read. Mutable after setup. */
+  refreshError?: Error;
+  sendError?: Error;
+  workspaceError?: Error;
+  timelineError?: Error;
+  usage?: Array<{ providerId: string; displayName: string; status?: string; windows: Array<Record<string, unknown>> }>;
+  /** Runs while usage is being read, as a concurrent change would. */
+  duringListUsage?: () => Promise<void>;
+  /** The account each provider signs in as, by email; a null one cannot be identified. Providers not listed use the main account. */
+  accounts?: Record<string, string | null>;
+  readSettings?: () => Promise<ProviderSettings | null>;
+  readResumeSettings?: () => Promise<ResumeSettings | null>;
+  /** Paseo's provider snapshot, read on each call; without it the snapshot lists no providers. */
+  providerSnapshot?: () => Array<{ provider: string; label?: string }>;
+}
+
+/** Daemon stand-in: agent snapshots by ID, recorded sends, and no way to create agents. */
+function fakePaseo(agents: Map<string, Partial<PaseoAgent>>, options: FakeOptions = {}) {
+  const sent: Array<{ agentId: string; text: string }> = [];
+  const sendOptions: unknown[] = [];
+  const listCalls: Array<{ filter?: { statuses?: string[]; includeBackground?: boolean } }> = [];
+  const timelineReads: Array<{ agentId: string; query: unknown }> = [];
+  let usageReads = 0;
+  let workspaceReads = 0;
+  const snapshot = (agentId: string, agent: Partial<PaseoAgent>) =>
+    ({
+      id: agentId,
+      status: "idle",
+      updatedAt: "2026-10-06T02:30:00.000Z",
+      lastUserMessageAt: "2026-10-06T02:00:00.000Z",
+      pendingPermissions: [],
+      attentionReason: null,
+      archivedAt: null,
+      activeTurn: null,
+      ...agent,
+    }) as PaseoAgent;
+  const api = {
+    agents: {
+      list: async (query: { filter?: { statuses?: string[]; includeBackground?: boolean } }) => {
+        listCalls.push(query);
+        if (options.listError) throw options.listError;
+        return {
+          entries: [...agents]
+            .filter(([agentId]) => query.filter?.includeBackground || !options.backgroundAgents?.includes(agentId))
+            .map(([agentId, agent]) => ({ agent: snapshot(agentId, agent), project: null }))
+            .filter((entry) => query.filter?.statuses?.includes(entry.agent.status) ?? true),
+          pageInfo: { nextCursor: null, prevCursor: null, hasMore: false },
+        };
+      },
+      ref: (agentId: string) => ({
+        refresh: async () => {
+          await options.duringAgentRefresh?.(agentId);
+          if (options.refreshError) throw options.refreshError;
+          const agent = agents.get(agentId);
+          return agent ? { agent: snapshot(agentId, agent), project: null } : null;
+        },
+        send: async (text: string, sendOption?: unknown) => {
+          if (options.sendError) throw options.sendError;
+          sent.push({ agentId, text });
+          sendOptions.push(sendOption);
+        },
+        timeline: {
+          refetch: async (query: unknown) => {
+            timelineReads.push({ agentId, query });
+            await options.duringTimelineRead?.(agentId);
+            if (options.timelineError) throw options.timelineError;
+            if (options.timelineFailure === "throw") throw new Error("timeline unavailable");
+            if (options.timelineFailure === "page") return { error: "timeline unavailable", entries: [] };
+            return {
+              error: null,
+              entries: (turnTimelines.get(agentId) ?? options.timelines?.[agentId] ?? [])
+                .map((item, seqStart) => ({ item, seqStart, timestamp: rowTimes.get(item) ?? EARLY_ROW })),
+            };
+          },
+        },
+      }),
+      create: () => {
+        throw new Error("auto-resume must never create agents");
+      },
+    },
+    workspaces: {
+      ref: (workspaceId: string) => ({
+        refresh: async () => {
+          workspaceReads += 1;
+          await options.duringWorkspaceRead?.();
+          if (options.workspaceError) throw options.workspaceError;
+          if (options.workspaceFailure) throw new Error("workspace unavailable");
+          return { id: workspaceId, background: options.backgroundWorkspaces?.includes(workspaceId) ?? false };
+        },
+      }),
+    },
+    config: {
+      get: async () => ({
+        requestId: "r",
+        config: {
+          providers: {
+            "omp-reserve": { extends: "omp" },
+            "omp-sub": { extends: "omp" },
+          },
+        },
+      }),
+    },
+    providers: {
+      snapshot: async () => ({ entries: options.providerSnapshot?.() ?? [] }),
+      listUsage: async () => {
+        usageReads += 1;
+        await options.duringListUsage?.();
+        return {
+          requestId: "r",
+          fetchedAt: clock.toISOString(),
+          providers: (options.usage ?? []).map((entry) => ({
+            status: "available",
+            planLabel: null,
+            ...entry,
+          })),
+        };
+      },
+    },
+  } as unknown as ResumerApi;
+  const readSubscription: SubscriptionReader = options.readSubscription ?? (async (_api, agent, _at, _launch, mode) => {
+    const email = options.accounts && agent.provider in options.accounts ? options.accounts[agent.provider] : MAIN_EMAIL;
+    if (!email) return unknownCheck();
+    const identity = `omp:${email}`;
+    if (mode === "identity") return { auth: "subscription", status: "unknown", identity };
+    if (options.usage === undefined && !options.duringListUsage) return { auth: "subscription", status: "ready", identity };
+    const result = await api.providers.listUsage();
+    const entry = result.providers.find((e) => e.displayName.toLowerCase().endsWith(` (${email.toLowerCase()})`));
+    if (!entry || entry.status !== "available" || !entry.windows.length) return { auth: "subscription", status: "unknown", identity };
+    const windows = entry.windows.map((w) => ({ id: w.id, usedPct: w.usedPct ?? 100 - (w.remainingPct ?? 0), resetAt: w.resetsAt ?? null }));
+    return { auth: "subscription", status: windows.some((w) => w.usedPct >= 100) ? "limited" : "ready", identity, windows };
+  });
+  return { api, sent, sendOptions, listCalls, timelineReads, readSubscription, usageReads: () => usageReads, workspaceReads: () => workspaceReads };
+}
+
+/** A turn end as Paseo sends it; `timeline` is what the agent's timeline then reads. */
+function turnEnded(
+  agentId: string,
+  provider: string,
+  outcome: PluginTurnOutcome,
+  timeline: AgentTimelineItem[] = [{ type: "user_message", text: "Implement the feature" }],
+  parentAgentId: string | null = null,
+): PluginHookEvents["agent.turn.after"] {
+  turnTimelines.set(agentId, timeline);
+  return {
+    agent: { id: agentId, workspaceId: "wks", parentAgentId, provider, cwd: "/repo", title: null, metadata: {}, background: false },
+    turnId: "turn-1",
+    outcome,
+  };
+}
+
+/** Replaces the agents' send; `send` gets the original, to wait before it or not call it at all. */
+function overrideSend(api: ResumerApi, send: (text: string, original: (text: string) => Promise<unknown>) => Promise<unknown>) {
+  const originalRef = api.agents.ref;
+  api.agents.ref = (id) => {
+    const handle = originalRef(id);
+    const original = handle.send;
+    return Object.assign(handle, { send: (text: string) => send(text, original) });
+  };
+}
+
+const failed = (message: string): PluginTurnOutcome => ({ kind: "failed", error: { message } });
+const closingNotice = (text: string): AgentTimelineItem[] => [
+  { type: "user_message", text: "Implement the feature" },
+  { type: "tool_call", callId: "c1", name: "Bash", status: "completed", detail: { type: "unknown" } } as unknown as AgentTimelineItem,
+  { type: "assistant_message", text },
+];
+
+async function setup(agents: Record<string, Partial<PaseoAgent>>, options?: FakeOptions) {
+  const map = new Map(Object.entries(agents));
+  const fake = fakePaseo(map, options);
+  const resumer = createResumer({
+    store, history, now: () => clock, readSettings: options?.readSettings, readResumeSettings: options?.readResumeSettings,
+    readSubscription: fake.readSubscription,
+  });
+  await resumer.attach(fake.api);
+  return { ...fake, agents: map, resumer };
+}
+
+test("ChatGPT 5h limit: schedules reset + 2 minutes and continues the same agent", async () => {
+  const { api, sent, resumer } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+
+  const [job] = await store.list();
+  assert.equal(job?.resetAt, "2026-10-06T05:00:00.000Z");
+  assert.equal(job?.dueAt, "2026-10-06T05:02:00.000Z");
+
+  advance(2 * 60 * MINUTE + MINUTE);
+  await resumer.tick();
+  assert.deepEqual(sent, [], "not before reset + 2 minutes");
+
+  advance(MINUTE);
+  await resumer.tick();
+  assert.deepEqual(sent, [{ agentId: "a1", text: CONTINUE_PROMPT }]);
+  assert.equal((await store.list())[0]?.state, "sent");
+
+  await resumer.tick();
+  assert.equal(sent.length, 1, "one continue per limit stop");
+
+  await resumer.onTurnEnded(turnEnded("a1", "omp", { kind: "completed" }), api);
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await recorded(), ["a1 continued"], "clearing a sent continue adds nothing");
+});
+
+test("Anthropic limit: continues after the reset in the notice", async () => {
+  const { api, sent, resumer } = await setup({ m1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("m1", "omp", { kind: "completed" }, closingNotice(ANTHROPIC_LIMIT)), api);
+
+  assert.equal((await store.list())[0]?.dueAt, "2026-10-06T06:02:00.000Z");
+  clock = new Date("2026-10-06T06:02:00.000Z");
+  await resumer.tick();
+  assert.deepEqual(sent, [{ agentId: "m1", text: CONTINUE_PROMPT }]);
+});
+
+test("a long answer followed by a separate Anthropic limit notice schedules and resumes once", async () => {
+  const { api, sent, resumer } = await setup({ m1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("m1", "omp", { kind: "completed" }, [
+    { type: "user_message", text: "Continue the research" },
+    { type: "assistant_message", text: "Research is still running. ".padEnd(834, "."), messageId: "answer" },
+    { type: "assistant_message", text: ANTHROPIC_LIMIT, messageId: "limit" },
+  ]), api);
+  assert.equal((await store.list())[0]?.dueAt, "2026-10-06T06:02:00.000Z");
+  clock = new Date("2026-10-06T06:02:00.000Z");
+  await resumer.tick();
+  await resumer.tick();
+  assert.equal(sent.length, 1);
+  assert.match(sent[0]!.text, /subagent that stopped.*existing ID/i);
+  assert.match(sent[0]!.text, /saved progress/i);
+  assert.match(sent[0]!.text, /finished work.*still running/i);
+});
+
+test("startup scan also detects a separate limit notice after a long Anthropic answer", async () => {
+  await setup({ m1: { provider: "omp" } }, { timelines: { m1: [
+    { type: "user_message", text: "Continue the research" },
+    { type: "assistant_message", text: "Research is still running. ".padEnd(834, "."), messageId: "answer" },
+    { type: "assistant_message", text: ANTHROPIC_LIMIT, messageId: "limit" },
+  ] } });
+  assert.equal((await store.list())[0]?.dueAt, "2026-10-06T06:02:00.000Z");
+});
+
+const pluginRow: AgentTimelineItem = { type: "plugin", id: "r1", pluginId: "stats", kind: "turn-stats", version: 1, data: { ms: 42_000 } };
+
+test("a later turn end whose timeline still closes on the notice behind a plugin row keeps the reservation", async () => {
+  const { api, sent, resumer } = await setup({ m1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("m1", "omp", { kind: "completed" }, closingNotice(ANTHROPIC_LIMIT)), api);
+  const before = await store.list();
+  assert.equal(before[0]?.dueAt, "2026-10-06T06:02:00.000Z");
+
+  // Another plugin appends a row, then a background subagent's notification ends another turn.
+  await resumer.onTurnEnded(turnEnded("m1", "omp", { kind: "completed" }, [...closingNotice(ANTHROPIC_LIMIT), pluginRow]), api);
+  assert.deepEqual(await store.list(), before);
+  assert.deepEqual(await recorded(), []);
+
+  clock = new Date("2026-10-06T06:02:00.000Z");
+  await resumer.tick();
+  assert.deepEqual(sent, [{ agentId: "m1", text: CONTINUE_PROMPT }]);
+});
+
+test("a turn that finishes with new output after the notice and a plugin row still cancels", async () => {
+  const { api, resumer } = await setup({ m1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("m1", "omp", { kind: "completed" }, closingNotice(ANTHROPIC_LIMIT)), api);
+  await resumer.onTurnEnded(turnEnded("m1", "omp", { kind: "completed" }, [
+    ...closingNotice(ANTHROPIC_LIMIT), pluginRow, { type: "assistant_message", text: "The subagent finished; all tests pass." }, pluginRow,
+  ]), api);
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await recorded(), ["m1 canceled/turn_finished"]);
+});
+
+test("startup scan detects a limit notice behind a plugin row", async () => {
+  await setup({ m1: { provider: "omp" } }, { timelines: { m1: [...closingNotice(ANTHROPIC_LIMIT), pluginRow] } });
+  assert.equal((await store.list())[0]?.dueAt, "2026-10-06T06:02:00.000Z");
+});
+
+test("a turn end reads the Anthropic notice from the agent's latest timeline", async () => {
+  const { api, sent, timelineReads, resumer } = await setup({ m1: { provider: "omp" } });
+  timelineReads.length = 0;
+  await resumer.onTurnEnded(turnEnded("m1", "omp", { kind: "completed" }, closingNotice(ANTHROPIC_LIMIT)), api);
+
+  assert.deepEqual(timelineReads, [{ agentId: "m1", query: { direction: "tail", limit: 20 } }]);
+  assert.equal((await store.list())[0]?.dueAt, "2026-10-06T06:02:00.000Z");
+  clock = new Date("2026-10-06T06:02:00.000Z");
+  await resumer.tick();
+  assert.deepEqual(sent, [{ agentId: "m1", text: CONTINUE_PROMPT }]);
+});
+
+test("a turn end carries no timeline, so the agent's timeline read classifies it", async () => {
+  const { api, resumer, timelineReads } = await setup({ m1: { provider: "omp" } });
+  timelineReads.length = 0;
+  const event = turnEnded("m1", "omp", { kind: "completed" }, closingNotice(ANTHROPIC_LIMIT));
+  assert.deepEqual(Object.keys(event).sort(), ["agent", "outcome", "turnId"]);
+  await resumer.onTurnEnded(event, api);
+
+  assert.deepEqual(timelineReads, [{ agentId: "m1", query: { direction: "tail", limit: 20 } }]);
+  assert.equal((await store.list())[0]?.dueAt, "2026-10-06T06:02:00.000Z");
+});
+
+test("a canceled turn reads no timeline", async () => {
+  const { api, timelineReads, resumer } = await setup({ m1: { provider: "omp" } });
+  timelineReads.length = 0;
+  await resumer.onTurnEnded(turnEnded("m1", "omp", { kind: "canceled", reason: "interrupted" }, closingNotice(ANTHROPIC_LIMIT)), api);
+  assert.deepEqual(timelineReads, []);
+  assert.deepEqual(await store.list(), []);
+});
+
+test("a notice before the latest user message is not this turn's", async () => {
+  const { api, resumer } = await setup({ m1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("m1", "omp", { kind: "completed" }, [
+    ...closingNotice(ANTHROPIC_LIMIT),
+    { type: "user_message", text: "Continue" },
+    { type: "assistant_message", text: "Done." },
+  ]), api);
+  assert.deepEqual(await store.list(), []);
+});
+
+for (const failure of ["page", "throw"] as const) {
+  test(`a timeline that cannot be read (${failure}) is logged and leaves the outcome to decide`, async () => {
+    const { api, resumer } = await setup({ a1: { provider: "omp" }, m1: { provider: "omp" } }, { timelineFailure: failure });
+    const logged = mock.method(console, "error", () => {});
+    try {
+      await resumer.onTurnEnded(turnEnded("m1", "omp", { kind: "completed" }, closingNotice(ANTHROPIC_LIMIT)), api);
+      assert.deepEqual(await store.list(), [], "no notice was read");
+      assert.deepEqual(logged.mock.calls.map((call) => call.arguments[0]), ["[usage-auto-resume] could not read the timeline of m1"]);
+      await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+      assert.equal((await store.list())[0]?.dueAt, "2026-10-06T05:02:00.000Z");
+    } finally {
+      logged.mock.restore();
+    }
+  });
+}
+
+test("startup scan goes on past a Anthropic agent whose timeline read is rejected", async () => {
+  const logged = mock.method(console, "error", () => {});
+  try {
+    await setup({
+      m1: { provider: "omp" },
+      a1: { provider: "omp", status: "error", lastError: CHATGPT_LIMIT },
+    }, { timelineFailure: "throw" });
+    assert.deepEqual((await store.list()).map((job) => job.agentId), ["a1"]);
+    assert.deepEqual(logged.mock.calls.map((call) => call.arguments[0]), ["[usage-auto-resume] could not read the timeline of m1"]);
+  } finally {
+    logged.mock.restore();
+  }
+});
+
+test("a structured limit code uses the existing usage-window fallback", async () => {
+  const { api, resumer } = await setup({ m1: { provider: "omp" } }, { usage: [{
+    providerId: "anthropic", displayName: `Anthropic (${MAIN_EMAIL})`,
+    windows: [{ id: "five_hour", label: "Session", usedPct: 100, resetsAt: "2026-10-06T04:00:00.000Z" }],
+  }] });
+  await resumer.onTurnEnded(turnEnded("m1", "omp", {
+    kind: "failed", error: { code: "rate_limit_exceeded", message: "Request rejected" },
+  }), api);
+  assert.equal((await store.list())[0]?.dueAt, "2026-10-06T04:02:00.000Z");
+});
+
+test("session diagnostics report distinct upstream routes without returning account identifiers", async () => {
+  const { api, sent } = await setup({
+    a: { provider: "omp", model: "openai-codex/gpt-6.2-sol" },
+    b: { provider: "omp", model: "anthropic/claude-opus-4-8" },
+    c: { provider: "omp", model: "anthropic/claude-haiku-4-5" },
+  });
+  const result = await diagnose(api, async () => ({ auth: "subscription", status: "ready", identity: "not-for-client" }));
+  assert.equal(result.rows.length, 2);
+  assert.ok(result.rows.every((row) => row.bound && !("identity" in row)));
+  assert.deepEqual(sent, []);
+});
+
+test("an OMP reservation bound to a login waits if its quota report disappears", async () => {
+  let available = true;
+  const { api, resumer, sent } = await setup({ a: { provider: "omp", model: "openai-codex/gpt-6.2-sol" } }, {
+    readSubscription: async () => ({ auth: "subscription", status: "ready", identity: available ? "original" : undefined }),
+  });
+  await resumer.onTurnEnded(turnEnded("a", "omp", failed(CHATGPT_LIMIT)), api);
+  available = false;
+  const pin = await pinOf(store, "a", RESET_DUE);
+  assert.deepEqual(await resumer.resumeNow(api, "a", pin), { result: "unverified", waiting: "auth" });
+  advance(122 * MINUTE);
+  await resumer.tick();
+  assert.equal(sent.length, 0);
+  assert.equal((await store.list())[0]?.waiting, "auth");
+});
+
+test("credit authorization requires a current exhausted reservation on the same OMP account", async () => {
+  let identity = "original";
+  const { api, resumer, agents } = await setup({ a: { provider: "omp", model: "openai-codex/gpt-6.2-sol" } }, {
+    readSubscription: async () => ({ auth: "subscription", status: "limited", identity }),
+  });
+  await resumer.onTurnEnded(turnEnded("a", "omp", failed(CHATGPT_LIMIT)), api);
+  const pin = await pinOf(store, "a", RESET_DUE);
+  assert.equal(await resumer.canSpend(api, "a", pin), true);
+  assert.equal(await resumer.canSpend(api, "a", { ...pin, id: "stale" }), false);
+  identity = "changed";
+  assert.equal(await resumer.canSpend(api, "a", pin), false);
+  identity = "original";
+  agents.get("a")!.model = "anthropic/claude-opus-4-8";
+  assert.equal(await resumer.canSpend(api, "a", pin), false);
+});
+
+test("supported profiles resume by default; providers that do not run Oh My Pi never do", async () => {
+  const { api, sent, resumer } = await setup({
+    s1: { provider: "omp-sub" }, m1: { provider: "omp" }, r1: { provider: "omp-reserve" }, o1: { provider: "other" },
+  });
+  await resumer.onTurnEnded(turnEnded("m1", "omp", { kind: "completed" }, closingNotice(ANTHROPIC_LIMIT)), api);
+  await resumer.onTurnEnded(turnEnded("s1", "omp-sub", { kind: "completed" }, closingNotice(ANTHROPIC_LIMIT)), api);
+  await resumer.onTurnEnded(turnEnded("r1", "omp-reserve", failed(CHATGPT_LIMIT)), api);
+  await resumer.onTurnEnded(turnEnded("o1", "other", failed(CHATGPT_LIMIT)), api);
+
+  assert.deepEqual((await store.list()).map((job) => job.agentId).sort(), ["m1", "r1", "s1"]);
+  advance(24 * 60 * MINUTE);
+  await resumer.tick();
+  assert.deepEqual(sent.map((message) => message.agentId).sort(), ["m1", "r1", "s1"]);
+});
+
+test("a provider turned off is not scheduled, even when another provider shares its account", async () => {
+  const { api, sent, resumer } = await setup({ c1: { provider: "omp" }, r1: { provider: "omp-reserve" } }, {
+    readSettings: async () => ({ ...DEFAULT_PROVIDER_SETTINGS, disabledProviders: ["omp-reserve"] }),
+  });
+  await resumer.onTurnEnded(turnEnded("c1", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.onTurnEnded(turnEnded("r1", "omp-reserve", failed(CHATGPT_LIMIT)), api);
+  assert.deepEqual((await store.list()).map((job) => job.agentId), ["c1"]);
+  advance(24 * 60 * MINUTE);
+  await resumer.tick();
+  assert.deepEqual(sent.map((message) => message.agentId), ["c1"]);
+});
+
+test("the same failure is scheduled once", async () => {
+  const { api, sent, resumer } = await setup({ a1: { provider: "omp" } });
+  const event = turnEnded("a1", "omp", failed(CHATGPT_LIMIT));
+  await Promise.all([resumer.onTurnEnded(event, api), resumer.onTurnEnded(event, api)]);
+  await resumer.onTurnEnded(event, api);
+
+  const jobs = await store.list();
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0]?.dueAt, "2026-10-06T05:02:00.000Z");
+
+  advance(3 * 60 * MINUTE);
+  await Promise.all([resumer.tick(), resumer.tick()]);
+  assert.equal(sent.length, 1);
+});
+
+test("a message the user sends before the schedule cancels it as its turn starts", async () => {
+  const { api, sent, resumer, agents } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+
+  advance(30 * MINUTE);
+  agents.set("a1", { provider: "omp", status: "running", lastUserMessageAt: "2026-10-06T03:30:00.000Z" });
+  await resumer.onTurnStarted({ id: "a1", provider: "omp" }, api);
+  assert.deepEqual(await store.list(), []);
+
+  advance(3 * 60 * MINUTE);
+  await resumer.tick();
+  await resumer.onTurnStarted({ id: "a1", provider: "omp" }, api);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await recorded(), ["a1 canceled/new_message"]);
+});
+
+test("a turn the user did not start keeps the reservation, and a limit again keeps what the user set", async () => {
+  const { api, sent, resumer, agents } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  const [first] = await store.list();
+  const dueAt = "2026-10-06T06:00:00.000Z";
+  await resumer.reschedule("a1", await pinOf(store, "a1", first!.dueAt), dueAt);
+  await resumer.setEnabled("a1", await pinOf(store, "a1", dueAt), false);
+  await resumer.setNote("a1", await pinOf(store, "a1"), "Rerun the failing test first.");
+  const before = await store.list();
+
+  // A subagent's notification starts a turn on its own: no new user message.
+  agents.set("a1", { provider: "omp", status: "running" });
+  await resumer.onTurnStarted({ id: "a1", provider: "omp" }, api);
+  assert.deepEqual(await store.list(), before);
+
+  agents.set("a1", { provider: "omp" });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  assert.deepEqual(await store.list(), before, "the same reset changes nothing");
+
+  // "Try again in 2 hours" read half an hour later: a new reset, still before the user's time.
+  advance(30 * MINUTE);
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  let [job] = await store.list();
+  assert.equal(job?.resetAt, "2026-10-06T05:30:00.000Z");
+  assert.deepEqual([job?.dueAt, job?.enabled, job?.note], [dueAt, false, "Rerun the failing test first."]);
+
+  // A reset after the user's time moves it there, and the switch and note stay.
+  advance(3 * 60 * MINUTE);
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  [job] = await store.list();
+  assert.deepEqual([job?.dueAt, job?.enabled, job?.note], ["2026-10-06T08:32:00.000Z", false, "Rerun the failing test first."]);
+  assert.equal(job?.userChosenTime, undefined, "the time is the plan's again");
+  assert.deepEqual(await recorded(), []);
+
+  await resumer.onTurnStarted({ id: "a1", provider: "omp" }, api);
+  await resumer.onTurnEnded(turnEnded("a1", "omp", { kind: "completed" }), api);
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await recorded(), ["a1 canceled/turn_finished"]);
+});
+
+test("a snapshot read before a message was recorded never cancels the reservation that message made", async () => {
+  const { api, resumer, agents } = await setup({ a1: { provider: "omp", lastUserMessageAt: "2026-10-06T02:30:00.000Z" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  assert.equal((await store.list())[0]?.baseline, "2026-10-06T02:30:00.000Z");
+  agents.set("a1", { provider: "omp", lastUserMessageAt: "2026-10-06T02:00:00.000Z" });
+  await resumer.onTurnStarted({ id: "a1", provider: "omp" }, api);
+  assert.equal((await store.list()).length, 1);
+  assert.deepEqual(await recorded(), []);
+});
+
+test("a turn the user stopped still cancels for a message recorded after it started", async () => {
+  const { api, resumer, agents } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.onTurnEnded(turnEnded("a1", "omp", { kind: "canceled", reason: "interrupted" }), api);
+  assert.equal((await store.list()).length, 1, "a stopped turn alone changes nothing");
+  agents.set("a1", { provider: "omp", lastUserMessageAt: "2026-10-06T03:30:00.000Z" });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", { kind: "canceled", reason: "interrupted" }), api);
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await recorded(), ["a1 canceled/new_message"]);
+});
+
+test("a prompt the timeline recorded after the stop cancels at the due time though the agent's message time lags", async () => {
+  // Paseo 0.19.0 and 0.19.1 save the prompt's timeline row first; a crash before the agent record
+  // is saved again leaves its lastUserMessageAt at the stop's prompt.
+  const { api, sent, resumer } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT), [recordedPrompt("2026-10-06T02:00:00.000Z"), { type: "assistant_message", text: CHATGPT_LIMIT }]), api);
+  assert.equal((await store.list())[0]?.baseline, "2026-10-06T02:00:00.000Z");
+  turnTimelines.set("a1", [...turnTimelines.get("a1")!, recordedPrompt("2026-10-06T03:30:00.000Z")]);
+
+  advance(3 * 60 * MINUTE);
+  await resumer.tick();
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await recorded(), ["a1 canceled/new_message"]);
+});
+
+test("a prompt Paseo rebuilt from provider history after a restart is not a new message", async () => {
+  // Paseo 0.16 to 0.18 reopen a closed agent, and 0.19 opens one with no saved rows, from the
+  // provider's history: the rows have no client message ID and the time of the rebuild.
+  const { api, sent, resumer, agents } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  agents.set("a1", { provider: "omp", status: "closed" });
+  turnTimelines.set("a1", [replayedPrompt("2026-10-06T05:01:30.000Z"), { type: "assistant_message", text: CHATGPT_LIMIT }]);
+
+  advance(3 * 60 * MINUTE);
+  await resumer.tick();
+  assert.deepEqual(sent, [{ agentId: "a1", text: CONTINUE_PROMPT }]);
+  assert.deepEqual(await recorded(), ["a1 continued"]);
+});
+
+test("the stop's own prompt never cancels its reservation when its row is stamped after the agent's message time", async () => {
+  // Paseo 0.18 sets lastUserMessageAt just before it stamps the prompt's row.
+  const prompt = recordedPrompt("2026-10-06T02:00:00.001Z");
+  // The startup scan plans a2's stop, which it missed, from the same kind of timeline.
+  const { api, sent, resumer } = await setup(
+    { a1: { provider: "omp" }, a2: { provider: "omp", status: "error", lastError: CHATGPT_LIMIT } },
+    { timelines: { a2: [prompt] } },
+  );
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT), [prompt, { type: "assistant_message", text: CHATGPT_LIMIT }]), api);
+  assert.equal((await store.list()).length, 2);
+
+  advance(3 * 60 * MINUTE);
+  await resumer.tick();
+  assert.deepEqual(sent.map((entry) => entry.agentId).sort(), ["a1", "a2"]);
+});
+
+test("a limit from the provider the agent has since switched from plans nothing", async () => {
+  // Paseo 0.19 switches a conversation's provider under the same agent ID; the old provider's turn
+  // end can be read after the switch.
+  const { api, resumer } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp-reserve", failed(CHATGPT_LIMIT)), api);
+  assert.deepEqual(await store.list(), []);
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  assert.equal((await store.list())[0]?.provider, "omp");
+});
+
+test("a reservation saved before stops recorded their time is decided by the agent's message time alone", async () => {
+  // Paseo 0.18 stamps a prompt's row just after it sets lastUserMessageAt, so the row of the
+  // stop's own prompt reads as later than the baseline an earlier version saved.
+  const { api, sent, resumer } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  await store.update("a1", (current) => {
+    if (!current) return undefined;
+    const saved: Partial<typeof current> & Record<string, unknown> = { ...current, baseline: "2026-10-06T02:00:00.000Z" };
+    delete saved.stoppedAt;
+    return saved as typeof current;
+  });
+  turnTimelines.set("a1", [recordedPrompt("2026-10-06T02:00:00.001Z"), { type: "assistant_message", text: CHATGPT_LIMIT }]);
+
+  advance(3 * 60 * MINUTE);
+  await resumer.tick();
+  assert.deepEqual(sent, [{ agentId: "a1", text: CONTINUE_PROMPT }]);
+});
+
+test("a stop planned while its timeline could not be read is not canceled by its own prompt's row", async () => {
+  const logged = mock.method(console, "error", () => {});
+  try {
+    const options: FakeOptions = { timelineError: new Error("timeline unavailable") };
+    const { api, sent, resumer } = await setup({ a1: { provider: "omp" } }, options);
+    await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT), [
+      recordedPrompt("2026-10-06T02:00:00.001Z"), { type: "assistant_message", text: CHATGPT_LIMIT },
+    ]), api);
+    assert.equal((await store.list()).length, 1);
+    delete options.timelineError;
+
+    advance(3 * 60 * MINUTE);
+    await resumer.tick();
+    assert.deepEqual(sent, [{ agentId: "a1", text: CONTINUE_PROMPT }]);
+  } finally {
+    logged.mock.restore();
+  }
+});
+
+test("a prompt recorded after a missed stop cancels the reservation the startup scan plans for it", async () => {
+  // Paseo 0.19.0 and 0.19.1 save a prompt's row before the agent record, so a crash right after the
+  // user answered a ChatGPT limit leaves the record at the error and the previous prompt's time.
+  const { sent, resumer } = await setup(
+    { a1: { provider: "omp", status: "error", lastError: CHATGPT_LIMIT } },
+    { timelines: { a1: [{ type: "assistant_message", text: CHATGPT_LIMIT }, recordedPrompt("2026-10-06T02:45:00.000Z")] } },
+  );
+  assert.equal((await store.list()).length, 1);
+
+  advance(3 * 60 * MINUTE);
+  await resumer.tick();
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await recorded(), ["a1 canceled/new_message"]);
+});
+
+test("a prompt recorded while the turn end is being read is not taken for the stop's own", async () => {
+  let armed = false;
+  const { api, sent, resumer } = await setup({ a1: { provider: "omp" } }, {
+    duringTimelineRead: async (agentId) => {
+      if (!armed) return;
+      armed = false;
+      turnTimelines.get(agentId)!.push(recordedPrompt("2026-10-06T03:00:01.000Z"));
+    },
+  });
+  const event = turnEnded("a1", "omp", failed(CHATGPT_LIMIT));
+  armed = true;
+  await resumer.onTurnEnded(event, api);
+  assert.equal((await store.list()).length, 1);
+
+  advance(3 * 60 * MINUTE);
+  await resumer.tick();
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await recorded(), ["a1 canceled/new_message"]);
+});
+
+test("a continue that usage still holds reads no timeline, at the tick or from Resume now", async () => {
+  // On Paseo 0.18 and earlier, reading a closed agent's timeline loads its session.
+  const usage: FakeOptions["usage"] = [{
+    providerId: "openai-codex", displayName: `ChatGPT (${MAIN_EMAIL})`,
+    windows: [{ id: "five_hour", label: "5-hour", usedPct: 100, resetsAt: "2026-10-06T07:30:00.000Z" }],
+  }];
+  const { api, sent, resumer, timelineReads } = await setup({ a1: { provider: "omp" } }, { usage });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  timelineReads.length = 0;
+
+  assert.equal((await resumer.resumeNow(api, "a1", await pinOf(store, "a1", "2026-10-06T05:02:00.000Z"))).result, "used_up");
+  advance(3 * 60 * MINUTE);
+  await resumer.tick();
+  assert.equal((await store.list())[0]?.dueAt, "2026-10-06T07:32:00.000Z", "postponed to the renewal");
+  assert.deepEqual(sent, []);
+  assert.deepEqual(timelineReads, []);
+});
+
+test("a limit whose agent switches provider while the stop is being planned plans nothing", async () => {
+  // Paseo 0.19 switches a conversation's provider under the same agent ID, here while the stop's
+  // account is read.
+  let armed = false;
+  let live: Map<string, Partial<PaseoAgent>> | undefined;
+  const { api, resumer, agents } = await setup({ a1: { provider: "omp" } }, {
+    readSubscription: async () => {
+      if (armed) live!.set("a1", { provider: "omp-reserve" });
+      armed = false;
+      return { auth: "subscription", status: "unknown", identity: `omp:${MAIN_EMAIL}` };
+    },
+  });
+  live = agents;
+  armed = true;
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  assert.deepEqual(await store.list(), []);
+});
+
+test("a limit whose agent is archived or deleted while the stop is being planned plans nothing", async () => {
+  // The account check takes seconds; archiving during it runs the archive hook before the plan is
+  // written, so the plan itself must see that the agent is gone.
+  for (const change of ["archived", "deleted"] as const) {
+    let armed = false;
+    let live: Map<string, Partial<PaseoAgent>> | undefined;
+    const { api, resumer, agents } = await setup({ a1: { provider: "omp" } }, {
+      readSubscription: async () => {
+        if (armed && change === "archived") live!.set("a1", { provider: "omp", archivedAt: "2026-10-06T03:00:01.000Z" });
+        if (armed && change === "deleted") live!.delete("a1");
+        armed = false;
+        return { auth: "subscription", status: "unknown", identity: `omp:${MAIN_EMAIL}` };
+      },
+    });
+    live = agents;
+    armed = true;
+    await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+    assert.deepEqual(await store.list(), [], change);
+  }
+});
+
+test("a stop that finds API billing after its agent switched provider leaves the new provider's reservation", async () => {
+  // Paseo 0.19 switches a conversation's provider under the same agent ID, here while the ChatGPT
+  // stop's account is read; the Anthropic turn has meanwhile stopped at its own limit.
+  let armed = false;
+  let live: Map<string, Partial<PaseoAgent>> | undefined;
+  const claudeRow = {
+    id: "c1", agentId: "a1", provider: "omp-reserve", resetAt: null, dueAt: "2026-10-06T06:02:00.000Z", baseline: "2026-10-06T03:00:01.000Z",
+    stoppedAt: "2026-10-06T03:00:02.000Z", attempts: 0, retries: 0, state: "pending" as const, enabled: true,
+  };
+  const { api, resumer, agents } = await setup({ a1: { provider: "omp" } }, {
+    readSubscription: async () => {
+      if (armed) {
+        armed = false;
+        live!.set("a1", { provider: "omp-reserve", lastUserMessageAt: "2026-10-06T03:00:01.000Z" });
+        await store.update("a1", () => claudeRow);
+      }
+      return { auth: "api", status: "unknown" };
+    },
+  });
+  live = agents;
+  armed = true;
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  assert.deepEqual((await store.list()).map((job) => job.id), ["c1"]);
+  assert.deepEqual(await recorded(), []);
+});
+
+test("a stop on the provider the agent switched to does not count what the previous provider's reservation did", async () => {
+  // Paseo 0.19 switches a conversation's provider under the same agent ID. A ChatGPT continue was sent,
+  // and the agent then moved to Anthropic, whose first turn stops at its limit.
+  const { api, sent, resumer, agents } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  advance(3 * 60 * MINUTE);
+  await resumer.tick();
+  assert.equal(sent.length, 1);
+  agents.set("a1", { provider: "omp-reserve" });
+  await resumer.onTurnEnded(turnEnded("a1", "omp-reserve", { kind: "completed" }, closingNotice(ANTHROPIC_LIMIT)), api);
+  const [job] = await store.list();
+  assert.deepEqual([job?.provider, job?.state, job?.attempts], ["omp-reserve", "pending", 0]);
+});
+
+test("a stop on the provider the agent switched to replaces the reservation it left", async () => {
+  const { api, resumer, agents } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  agents.set("a1", { provider: "omp-reserve" });
+  await resumer.onTurnEnded(turnEnded("a1", "omp-reserve", { kind: "completed" }, closingNotice(ANTHROPIC_LIMIT)), api);
+  const [job] = await store.list();
+  assert.deepEqual([job?.provider, job?.state, job?.attempts], ["omp-reserve", "pending", 0]);
+  assert.deepEqual(await recorded(), ["a1 canceled/provider_changed"]);
+});
+
+test("a finished turn on either provider ends the chain, so switching back starts a fresh one", async () => {
+  // Paseo 0.19 switches a conversation's provider under the same agent ID. A finished turn shows the
+  // conversation went on, whichever provider ran it; only a stop is planned per provider.
+  const { api, sent, resumer, agents } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  advance(3 * 60 * MINUTE);
+  await resumer.tick();
+  assert.equal(sent.length, 1);
+  agents.set("a1", { provider: "omp" });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", { kind: "completed" }), api);
+  assert.deepEqual(await store.list(), [], "the sent record is cleared");
+
+  agents.set("a1", { provider: "omp" });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  const [job] = await store.list();
+  assert.deepEqual([job?.provider, job?.attempts, job?.retries], ["omp", 0, 0]);
+});
+
+test("a stop that finds API billing keeps the session it checked, so a later stop checks the same route", async () => {
+  // Only a session-open hook gives a Anthropic session an API gateway; the session stays open after the
+  // first stop finds API billing, and its next stop must find the same route.
+  const launches: Array<Record<string, boolean> | undefined> = [];
+  const { api, resumer } = await setup({ m1: { provider: "omp" } }, {
+    readSubscription: async (_api, _agent, _at, launch) => {
+      launches.push(launch?.authEnv);
+      return { auth: "api", status: "unknown" };
+    },
+  });
+  resumer.rememberSession({ agentId: "m1", provider: "omp", purpose: "interactive", env: { ANTHROPIC_BASE_URL: "https://gateway.example" } });
+  for (let stop = 0; stop < 2; stop += 1) {
+    await resumer.onTurnEnded(turnEnded("m1", "omp", { kind: "completed" }, closingNotice(ANTHROPIC_LIMIT)), api);
+  }
+  assert.deepEqual(launches, [{ ANTHROPIC_BASE_URL: true }, { ANTHROPIC_BASE_URL: true }]);
+  assert.deepEqual(await store.list(), []);
+});
+
+test("a stop that finds API billing touches only its own provider's rows", async () => {
+  // A sent record left from Anthropic before the agent moved to ChatGPT is not the ChatGPT stop's to clear.
+  const claudeSent = {
+    id: "c1", agentId: "a1", provider: "omp-reserve", resetAt: null, dueAt: "2026-10-06T02:40:00.000Z", baseline: "2026-10-06T02:00:00.000Z",
+    stoppedAt: "2026-10-06T02:30:00.000Z", attempts: 0, retries: 0, state: "sent" as const, enabled: true,
+  };
+  const { api, resumer } = await setup({ a1: { provider: "omp" } }, {
+    readSubscription: async () => ({ auth: "api", status: "unknown" }),
+  });
+  await store.update("a1", () => claudeSent);
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  assert.deepEqual((await store.list()).map((job) => job.id), ["c1"]);
+});
+
+test("an account check never uses the session or saved launch of a provider the agent has left", async () => {
+  // Paseo 0.19 switches a conversation between two ChatGPT profiles under the same agent ID; each
+  // profile has its own XDG_DATA_HOME.
+  const launches: Array<string | undefined> = [];
+  const { api, resumer } = await setup({ a1: { provider: "omp-reserve" } }, {
+    readSubscription: async (_api, _agent, _at, launch) => {
+      launches.push(launch?.env.XDG_DATA_HOME);
+      return { auth: "subscription", status: "unknown", identity: "omp:reserve@example.com" };
+    },
+  });
+  resumer.rememberSession({ agentId: "a1", provider: "omp", purpose: "interactive", env: { XDG_DATA_HOME: join(dir, "main-home") } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp-reserve", failed(CHATGPT_LIMIT)), api);
+  assert.deepEqual(launches, [undefined], "the other profile's session");
+
+  await store.update("a1", (current) => current && { ...current, provider: "omp", launch: { env: { XDG_DATA_HOME: join(dir, "main-home") }, authEnv: {} } });
+  launches.length = 0;
+  await resumer.onTurnEnded(turnEnded("a1", "omp-reserve", failed(CHATGPT_LIMIT)), api);
+  assert.deepEqual(launches, [undefined], "the other profile's saved reservation");
+});
+
+test("a stop that finds API billing keeps the session the agent opened on the provider it switched to", async () => {
+  // Paseo 0.19 opens the target provider's session before it commits a switch, so the outgoing
+  // ChatGPT profile's stop can still confirm its own provider afterwards.
+  const launches: Array<string | undefined> = [];
+  let route: "api" | "subscription" = "api";
+  const { api, resumer, agents } = await setup({ a1: { provider: "omp" } }, {
+    readSubscription: async (_api, agent, _at, launch) => {
+      if (agent.provider === "omp-reserve") launches.push(launch?.env.XDG_DATA_HOME);
+      return route === "api" ? { auth: "api", status: "unknown" } : { auth: "subscription", status: "unknown", identity: "omp:reserve@example.com" };
+    },
+  });
+  resumer.rememberSession({ agentId: "a1", provider: "omp-reserve", purpose: "interactive", env: { XDG_DATA_HOME: join(dir, "reserve-home") } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  route = "subscription";
+  agents.set("a1", { provider: "omp-reserve" });
+  await resumer.onTurnEnded(turnEnded("a1", "omp-reserve", failed(CHATGPT_LIMIT)), api);
+  assert.deepEqual(launches, [join(dir, "reserve-home")]);
+});
+
+test("a provider switch during the due-time timeline read still cancels before the claim", async () => {
+  let armed = false;
+  const { api, sent, resumer, agents } = await setup({ a1: { provider: "omp" } }, {
+    duringTimelineRead: async () => {
+      if (!armed) return;
+      armed = false;
+      agents.set("a1", { provider: "omp-reserve" });
+    },
+  });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  armed = true;
+  assert.deepEqual(await resumer.resumeNow(api, "a1", await pinOf(store, "a1", "2026-10-06T05:02:00.000Z")), { result: "canceled", reason: "provider_changed" });
+  assert.deepEqual(sent, []);
+});
+
+test("a turn that fails without a limit keeps the reservation", async () => {
+  const { api, resumer } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  const before = await store.list();
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed("stream disconnected before completion")), api);
+  assert.deepEqual(await store.list(), before);
+  assert.deepEqual(await recorded(), []);
+});
+
+test("a turn that finishes after a new message is recorded as the message, whatever the settings", async () => {
+  const { api, resumer, agents } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  agents.set("a1", { provider: "omp", lastUserMessageAt: "2026-10-06T03:30:00.000Z" });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", { kind: "completed" }), api);
+  assert.deepEqual(await recorded(), ["a1 canceled/new_message"]);
+
+  const unreadable = await setup({ a2: { provider: "omp" } });
+  await unreadable.resumer.onTurnEnded(turnEnded("a2", "omp", failed(CHATGPT_LIMIT)), unreadable.api);
+  const offline = createResumer({ store, history, now: () => clock, readSettings: async () => null, readSubscription: unreadable.readSubscription });
+  await offline.onTurnEnded(turnEnded("a2", "omp", { kind: "completed" }), unreadable.api);
+  assert.deepEqual(await store.list(), [], "a finished turn needs no settings to clear it");
+  assert.equal((await recorded()).at(-1), "a2 canceled/turn_finished");
+});
+
+test("a reservation turned off waits for the agent's own turn, and stays off when that turn stops at the limit", async () => {
+  const { api, sent, resumer, agents } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.setEnabled("a1", await pinOf(store, "a1", "2026-10-06T05:02:00.000Z"), false);
+  agents.set("a1", { provider: "omp", status: "running" });
+  advance(3 * 60 * MINUTE);
+  await resumer.tick();
+  assert.equal((await store.list()).length, 1, "not skipped while the turn runs");
+  assert.deepEqual(await recorded(), []);
+
+  agents.set("a1", { provider: "omp" });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  const [job] = await store.list();
+  assert.equal(job?.enabled, false, "the user's switch survives the new plan");
+  clock = new Date(job!.dueAt);
+  await resumer.tick();
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await recorded(), ["a1 skipped"]);
+});
+
+test("a retry still waiting is planned again without giving up or counting", async () => {
+  const { api, resumer } = await setup({ g1: { provider: "omp-reserve" } });
+  await store.update("g1", () => ({
+    agentId: "g1", provider: "omp-reserve", resetAt: "2026-10-06T05:00:00.000Z", dueAt: "2026-10-06T05:02:00.000Z",
+    baseline: "2026-10-06T02:00:00.000Z", attempts: 4, state: "pending", enabled: true, retries: 3,
+  }));
+  await resumer.onTurnEnded(turnEnded("g1", "omp-reserve", failed("RESOURCE_EXHAUSTED: Quota exceeded")), api);
+  const [job] = await store.list();
+  assert.deepEqual([job?.state, job?.attempts, job?.retries, job?.dueAt], ["pending", 4, 3, "2026-10-06T04:00:00.000Z"]);
+  assert.deepEqual(await recorded(), []);
+});
+
+test("an OMP upstream switch gates alias scans, bare IDs, delivery and pending jobs without disabling other providers", async () => {
+  let settings: ProviderSettings = { ...DEFAULT_PROVIDER_SETTINGS, policy: { disabledOmpUpstreams: ["anthropic"] } };
+  const stopped = { status: "error", lastError: CHATGPT_LIMIT, model: "anthropic/claude" } as const;
+  const { api, sent, resumer, timelineReads } = await setup({
+    alias: { ...stopped, provider: "omp-reserve" },
+    bare: { provider: "omp", model: "claude" },
+    active: { provider: "omp", model: "openai-codex/gpt" },
+  }, {
+    readSettings: async () => settings,
+    readSubscription: async (_api, agent) => ({ auth: "subscription", status: "ready", upstream: agent.id === "bare" ? "anthropic" : undefined }),
+  });
+  assert.equal(timelineReads.some((read) => read.agentId === "alias"), false);
+  await resumer.onTurnEnded(turnEnded("bare", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.onTurnEnded(turnEnded("active", "omp", failed(CHATGPT_LIMIT)), api);
+  assert.deepEqual((await store.list()).map((row) => row.agentId).sort(), ["active"]);
+  settings = { ...settings, policy: { disabledOmpUpstreams: ["openai-codex"] } };
+  assert.deepEqual(await resumer.resumeNow(api, "active", await pinOf(store, "active")), { result: "canceled", reason: "provider_off" });
+  await resumer.onTurnEnded(turnEnded("alias", "omp-reserve", failed(CHATGPT_LIMIT)), api);
+  settings = { ...settings, policy: { disabledOmpUpstreams: ["anthropic"] } };
+  await resumer.reconcileProviders();
+  assert.deepEqual((await store.list()).map((row) => row.agentId), []);
+  assert.deepEqual(sent, []);
+});
+
+test("snooze composes with quiet hours, preserves a pending note, and clearing restores the original time", async () => {
+  let settings: ProviderSettings = { ...DEFAULT_PROVIDER_SETTINGS, policy: {
+    graceMinutes: 7, snoozeUntil: "2026-10-06T22:15:00.000Z", quietHours: { start: "22:00", end: "06:00" },
+  } };
+  const { api, resumer } = await setup({ a1: { provider: "omp" } }, { readSettings: async () => settings });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  const pin = await pinOf(store, "a1");
+  assert.equal(pin.dueAt, "2026-10-07T06:00:00.000Z");
+  await resumer.setNote("a1", pin, "keep");
+  assert.deepEqual(await resumer.reschedule("a1", pin, "2026-10-06T23:00:00.000Z"), {
+    changed: false, reason: "too-early", earliest: "2026-10-07T06:00:00.000Z",
+  });
+  settings = { ...settings, policy: { graceMinutes: 7 } };
+  await resumer.reconcileProviders();
+  const [job] = await store.list();
+  assert.deepEqual([job?.dueAt, job?.note, job?.attempts], ["2026-10-06T05:07:00.000Z", "keep", 0]);
+  assert.deepEqual(await resumer.reschedule("a1", await pinOf(store, "a1"), "2026-10-06T05:05:00.000Z"), {
+    changed: false, reason: "too-early", earliest: "2026-10-06T05:07:00.000Z",
+  });
+});
+
+test("quiet hours enabled during usage lookup hold the claim without consuming a retry", async () => {
+  let settings: ProviderSettings = DEFAULT_PROVIDER_SETTINGS;
+  const { api, resumer, sent } = await setup({ a1: { provider: "omp" } }, {
+    readSettings: async () => settings,
+    readSubscription: async (_api, _agent, _at, _launch, mode) => {
+      if (mode !== "identity") settings = { ...settings, policy: { quietHours: { start: "05:00", end: "07:00" } } };
+      return { auth: "subscription", status: "ready" };
+    },
+  });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  advance(122 * MINUTE);
+  await resumer.tick();
+  assert.equal(sent.length, 0);
+  const [job] = await store.list();
+  assert.deepEqual([job?.dueAt, job?.attempts], ["2026-10-06T07:00:00.000Z", 0]);
+  clock = new Date(job!.dueAt);
+  await resumer.tick();
+  assert.deepEqual(sent.map((row) => row.agentId), ["a1"]);
+});
+
+test("periodic recovery does not revive skipped stops, even after a rename and restart, but accepts a new prompt", async () => {
+  const { api, resumer, agents, listCalls, readSubscription } = await setup({});
+  const stopped = { provider: "omp", status: "error", lastError: CHATGPT_LIMIT, updatedAt: clock.toISOString() } as const;
+  agents.set("lost", stopped);
+  await Promise.all([resumer.periodicScan(), resumer.periodicScan()]);
+  assert.equal(listCalls.length, 2, "one startup scan and one periodic scan");
+  await resumer.setEnabled("lost", await pinOf(store, "lost"), false);
+  advance(122 * MINUTE);
+  await resumer.tick();
+  assert.deepEqual(await recorded(), ["lost skipped"]);
+  advance(MINUTE);
+  agents.set("lost", { ...stopped, updatedAt: clock.toISOString(), title: "Renamed" });
+  await resumer.periodicScan();
+  assert.deepEqual(await store.list(), []);
+  const restarted = createResumer({ store, history, now: () => clock, readSubscription });
+  await restarted.attach(api);
+  assert.deepEqual(await store.list(), []);
+  agents.set("lost", { ...stopped, updatedAt: clock.toISOString(), lastUserMessageAt: clock.toISOString() });
+  await restarted.periodicScan();
+  assert.equal((await store.list())[0]?.baseline, clock.toISOString());
+});
+
+test("periodic scans never restart a chain stopped by the configured attempt bound", async () => {
+  const { resumer, api, agents, sent } = await setup({ a1: { provider: "omp" } }, {
+    readSettings: async () => ({ ...DEFAULT_PROVIDER_SETTINGS, policy: { retryMinutes: [4, 9], maxAttempts: 1 } }),
+  });
+  const limit = failed("Rate limit exceeded");
+  await resumer.onTurnEnded(turnEnded("a1", "omp", limit), api);
+  advance(4 * MINUTE);
+  await resumer.tick();
+  assert.equal(sent.length, 1);
+  agents.set("a1", { provider: "omp", status: "error", lastError: "Rate limit exceeded", updatedAt: clock.toISOString() });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", limit), api);
+  await resumer.periodicScan();
+  assert.deepEqual(await recorded(), ["a1 continued", "a1 gave_up/attempts"]);
+  assert.deepEqual(await store.list(), []);
+});
+
+test("Oh My Pi limit: schedules the notice reset and continues the same agent", async () => {
+  const { api, sent, resumer } = await setup({ o1: { provider: "omp", model: "anthropic/claude-opus-4-8" } });
+  await resumer.onTurnEnded(turnEnded("o1", "omp", failed(CHATGPT_LIMIT)), api);
+
+  const [job] = await store.list();
+  assert.equal(job?.provider, "omp");
+  assert.equal(job?.resetAt, "2026-10-06T05:00:00.000Z");
+  assert.equal(job?.dueAt, "2026-10-06T05:02:00.000Z");
+  assert.equal((await resumer.listScheduled(api))[0]?.model, "anthropic/claude-opus-4-8", "the row names the model its quota routes through");
+
+  advance(2 * 60 * MINUTE + MINUTE);
+  await resumer.tick();
+  assert.deepEqual(sent, [], "not before reset + 2 minutes");
+
+  advance(MINUTE);
+  await resumer.tick();
+  assert.deepEqual(sent, [{ agentId: "o1", text: CONTINUE_PROMPT }]);
+  const [entry] = await resumer.listHistory(api);
+  assert.equal(entry?.model, "anthropic/claude-opus-4-8");
+  assert.equal(entry?.upstream, "anthropic");
+  assert.equal(entry?.scheduledAt, "2026-10-06T03:00:00.000Z");
+});
+
+test("startup scan finds an Oh My Pi closing notice, including through a provider that extends omp", async () => {
+  clock = new Date("2026-10-06T03:10:00.000Z");
+  await setup(
+    { o1: { provider: "omp-reserve", status: "idle", updatedAt: "2026-10-06T03:05:00.000Z" } },
+    { timelines: { o1: closingNotice(ANTHROPIC_LIMIT) } },
+  );
+  const [job] = await store.list();
+  assert.equal(job?.provider, "omp-reserve");
+  assert.equal(job?.dueAt, "2026-10-06T06:02:00.000Z");
+});
+
+test("startup scan falls back to the timeline when an Oh My Pi agent's saved error is generic", async () => {
+  clock = new Date("2026-10-06T03:10:00.000Z");
+  await setup(
+    { o1: { provider: "omp", status: "error", lastError: "OMP turn failed", updatedAt: "2026-10-06T03:05:00.000Z" } },
+    { timelines: { o1: closingNotice(ANTHROPIC_LIMIT) } },
+  );
+  const [job] = await store.list();
+  assert.equal(job?.provider, "omp");
+  assert.equal(job?.dueAt, "2026-10-06T06:02:00.000Z");
+});
+
+test("the agent is read again after the usage lookup, before anything is claimed or sent", async () => {
+  const changes: Array<[string, Partial<PaseoAgent> | null]> = [
+    ["agent_missing", null],
+    ["archived", { archivedAt: "2026-10-06T05:01:00.000Z" }],
+    ["model_changed", { model: "gpt-b" }],
+    ["provider_changed", { provider: "omp-reserve" }],
+    ["new_message", { lastUserMessageAt: "2026-10-06T05:01:00.000Z" }],
+    ["agent_busy", { status: "initializing" }],
+    ["permission", { attentionReason: "permission" }],
+    ["busy", { status: "running" }],
+  ];
+  for (const [result, change] of changes) {
+    clock = START;
+    let agents: Map<string, Partial<PaseoAgent>> | undefined;
+    let armed = false;
+    const base = { provider: "omp", model: "gpt-a" } as Partial<PaseoAgent>;
+    // Changes the agent during the due-time usage lookup only; the plan's own lookup sees it as it is.
+    const ready: SubscriptionReader = async () => {
+      if (armed && change) agents!.set("a1", { ...base, ...change });
+      else if (armed) agents!.delete("a1");
+      return { auth: "subscription", status: "ready", identity: "account-model" };
+    };
+    const fake = await setup({ a1: base }, { readSubscription: ready });
+    agents = fake.agents;
+    await fake.resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), fake.api);
+    armed = true;
+    const outcome = await fake.resumer.resumeNow(fake.api, "a1", await pinOf(store, "a1", "2026-10-06T05:02:00.000Z"));
+    assert.deepEqual(outcome, result === "busy" ? { result: "busy" } : { result: "canceled", reason: result }, result);
+    assert.deepEqual(fake.sent, [], result);
+  }
+});
+
+test("provider settings are read again after the usage lookup", async () => {
+  let armed = false;
+  let readable = true;
+  const { api, sent, resumer } = await setup({ a1: { provider: "omp" } }, {
+    readSubscription: async () => {
+      if (armed) readable = false;
+      return { auth: "subscription", status: "ready", identity: "account-model" };
+    },
+    readSettings: async () => (readable ? DEFAULT_PROVIDER_SETTINGS : null),
+  });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  armed = true;
+  assert.deepEqual(await resumer.resumeNow(api, "a1", await pinOf(store, "a1", "2026-10-06T05:02:00.000Z")), { result: "unavailable" });
+  assert.equal((await store.list()).length, 1, "unreadable settings wait");
+  assert.deepEqual(sent, []);
+});
+
+test("the tick also reads the agent again after the usage lookup", async () => {
+  let agents: Map<string, Partial<PaseoAgent>> | undefined;
+  let archive = false;
+  const ready: SubscriptionReader = async () => {
+    if (archive) agents!.set("a1", { provider: "omp", archivedAt: "2026-10-06T05:01:00.000Z" });
+    return { auth: "subscription", status: "ready", identity: "account-model" };
+  };
+  const fake = await setup({ a1: { provider: "omp" } }, { readSubscription: ready });
+  agents = fake.agents;
+  await fake.resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), fake.api);
+  archive = true;
+  advance(3 * 60 * MINUTE);
+  await fake.resumer.tick();
+  assert.deepEqual(fake.sent, []);
+  assert.deepEqual(await recorded(), ["a1 canceled/archived"]);
+});
+
+test("a reservation planned again stays bound to its account, and another account cancels it", async () => {
+  let identity: string | undefined = "account-a";
+  const reader: SubscriptionReader = async () => (identity ? { auth: "subscription", status: "unknown", identity } : unknownCheck());
+  const { api, resumer } = await setup({ a1: { provider: "omp" } }, { readSubscription: reader });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  identity = undefined;
+  advance(30 * MINUTE);
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  assert.equal((await store.list())[0]?.identity, "account-a", "an account that cannot be read keeps the bound one");
+  identity = "account-b";
+  advance(30 * MINUTE);
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await recorded(), ["a1 canceled/account_changed"]);
+});
+
+test("a retry still waiting that is planned onto a stated reset starts its retries over", async () => {
+  const { api, resumer } = await setup({ a1: { provider: "omp" } });
+  await store.update("a1", () => ({
+    agentId: "a1", provider: "omp", resetAt: null, dueAt: "2026-10-06T04:00:00.000Z",
+    baseline: "2026-10-06T02:00:00.000Z", attempts: 0, state: "pending", enabled: true, retries: 3,
+  }));
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  const [job] = await store.list();
+  assert.deepEqual([job?.resetAt, job?.retries], ["2026-10-06T05:00:00.000Z", 0]);
+});
+
+test("a finished turn clears the reservation even when the agent cannot be read, and leaves a continue being sent", async () => {
+  const { api, resumer } = await setup({ a1: { provider: "omp" }, a2: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  const ref = api.agents.ref;
+  api.agents.ref = (id) => Object.assign(ref(id), { refresh: async () => { throw new Error("daemon busy"); } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", { kind: "completed" }), api);
+  api.agents.ref = ref;
+  assert.deepEqual(await recorded(), ["a1 canceled/turn_finished"]);
+
+  await resumer.onTurnEnded(turnEnded("a2", "omp", failed(CHATGPT_LIMIT)), api);
+  await store.update("a2", (job) => job && { ...job, state: "sending" });
+  await resumer.onTurnEnded(turnEnded("a2", "omp", { kind: "completed" }), api);
+  assert.equal((await store.list())[0]?.state, "sending", "its claim still guards against a second send");
+});
+
+test("the same stated reset under another account cancels a pending reservation", async () => {
+  let identity = "account-a";
+  const { api, resumer } = await setup({ m1: { provider: "omp" } }, {
+    readSubscription: async () => ({ auth: "subscription", status: "unknown", identity }),
+  });
+  const notice = () => turnEnded("m1", "omp", { kind: "completed" }, closingNotice(ANTHROPIC_LIMIT));
+  await resumer.onTurnEnded(notice(), api);
+  await resumer.onTurnEnded(notice(), api);
+  assert.equal((await store.list())[0]?.identity, "account-a");
+  identity = "account-b";
+  await resumer.onTurnEnded(notice(), api);
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await recorded(), ["m1 canceled/account_changed"]);
+});
+
+test("a turn event acts on the reservation it read, even moved, and not on one that replaced it", async () => {
+  for (const [meanwhile, kept] of [["moved", false], ["replaced", true]] as const) {
+    clock = START;
+    const { api, resumer } = await setup({ a1: { provider: "omp" } });
+    const earlier = (await recorded()).length;
+    await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+    // While the finished turn's handler reads the agent, the tick postpones the reservation, or
+    // a later stop replaces it.
+    const ref = api.agents.ref;
+    api.agents.ref = (id) => {
+      const handle = ref(id);
+      const refresh = handle.refresh;
+      return Object.assign(handle, {
+        refresh: async () => {
+          await store.update("a1", (job) => job && { ...job, dueAt: "2026-10-06T06:00:00.000Z", ...(meanwhile === "replaced" ? { id: "newer" } : {}) });
+          return refresh();
+        },
+      });
+    };
+    await resumer.onTurnEnded(turnEnded("a1", "omp", { kind: "completed" }), api);
+    api.agents.ref = ref;
+    assert.equal((await store.list()).length, kept ? 1 : 0, meanwhile);
+    assert.deepEqual((await recorded()).slice(earlier), kept ? [] : ["a1 canceled/turn_finished"], meanwhile);
+    await store.update("a1", () => null);
+  }
+});
+
+test("a new message still cancels at a limit when the reservation changed while the agent was read", async () => {
+  const { api, resumer, agents } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.setNote("a1", await pinOf(store, "a1"), "For the earlier request.");
+  agents.set("a1", { provider: "omp", lastUserMessageAt: "2026-10-06T03:30:00.000Z" });
+  const ref = api.agents.ref;
+  api.agents.ref = (id) => {
+    const handle = ref(id);
+    const refresh = handle.refresh;
+    return Object.assign(handle, {
+      refresh: async () => {
+        await resumer.reschedule("a1", await pinOf(store, "a1", "2026-10-06T05:02:00.000Z"), "2026-10-06T05:20:00.000Z");
+        return refresh();
+      },
+    });
+  };
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  api.agents.ref = ref;
+  const [job] = await store.list();
+  assert.deepEqual([job?.baseline, job?.note, job?.userChosenTime], ["2026-10-06T03:30:00.000Z", undefined, undefined]);
+  assert.deepEqual(await recorded(), ["a1 canceled/new_message"]);
+});
+
+test("a new message cancels at a limit even when no new reservation can be planned", async () => {
+  let readable = true;
+  const { api, resumer, agents } = await setup({ a1: { provider: "omp" } }, { readSettings: async () => (readable ? DEFAULT_PROVIDER_SETTINGS : null) });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  agents.set("a1", { provider: "omp", lastUserMessageAt: "2026-10-06T03:30:00.000Z" });
+  readable = false;
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await recorded(), ["a1 canceled/new_message"]);
+});
+
+test("a reservation saved before ids existed gets one that stays until it is stored", async () => {
+  const row = { agentId: "a1", provider: "omp", resetAt: null, dueAt: "2026-10-06T05:02:00.000Z", baseline: null, attempts: 0, state: "pending", enabled: true, retries: 0 };
+  await writeFile(join(dir, "jobs.json"), JSON.stringify({ version: 1, jobs: [row] }));
+  const first = (await store.list())[0]!.id;
+  assert.equal((await store.list())[0]!.id, first);
+  await store.update("a1", (job) => job && { ...job, enabled: false });
+  const saved = JSON.parse(await readFile(join(dir, "jobs.json"), "utf8")) as { jobs: Array<{ id?: string }> };
+  assert.equal(saved.jobs[0]!.id, first);
+});
+
+test("a limit after a continue being sent counts it as sent", async () => {
+  const { api, resumer } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  await store.update("a1", (job) => job && { ...job, state: "sending" });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  const [job] = await store.list();
+  assert.deepEqual([job?.state, job?.attempts], ["pending", 1]);
+});
+
+test("archiving or an API route leaves a continue being sent with its claim", async () => {
+  let route: "subscription" | "api" = "subscription";
+  const { api, resumer } = await setup({ a1: { provider: "omp" } }, {
+    readSubscription: async () => (route === "api" ? { auth: "api", status: "unknown" } : { auth: "subscription", status: "ready", identity: "account-model" }),
+  });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  await store.update("a1", (job) => job && { ...job, state: "sending" });
+  await resumer.forget("a1");
+  assert.equal((await store.list())[0]?.state, "sending", "archived");
+  route = "api";
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  assert.equal((await store.list())[0]?.state, "sending", "API route");
+  assert.deepEqual(await recorded(), []);
+});
+
+test("turning a provider off cancels its reservation even if it moved meanwhile", async () => {
+  let off = false;
+  const { api, resumer } = await setup({ a1: { provider: "omp" } }, {
+    readSettings: async () => ({ ...DEFAULT_PROVIDER_SETTINGS, disabledProviders: off ? ["omp"] : [] }),
+  });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  off = true;
+  // The user moves it between the list read and the cancel.
+  const shown = await pinOf(store, "a1");
+  const list = store.list;
+  store.list = async () => {
+    const jobs = await list();
+    store.list = list;
+    await resumer.reschedule("a1", shown, "2026-10-06T05:40:00.000Z");
+    return jobs;
+  };
+  await resumer.reconcileProviders();
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await recorded(), ["a1 canceled/provider_off"]);
+});
+
+test("the continue is steered into a turn that starts after the last check", async () => {
+  const { api, sendOptions, resumer } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  advance(3 * 60 * MINUTE);
+  await resumer.tick();
+  assert.deepEqual(sendOptions, [{ activeTurnBehavior: "steer" }]);
+});
+
+test("a sent continue drops the user's time with its note", async () => {
+  const { api, resumer } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.reschedule("a1", await pinOf(store, "a1", "2026-10-06T05:02:00.000Z"), "2026-10-06T05:30:00.000Z");
+  clock = new Date("2026-10-06T05:30:00.000Z");
+  await resumer.tick();
+  const [row] = await store.list();
+  assert.deepEqual([row?.state, row?.userChosenTime], ["sent", undefined]);
+});
+
+test("a due reservation waits while a turn the user did not start runs, without reading usage", async () => {
+  let reads = 0;
+  const { api, sent, resumer, agents } = await setup({ a1: { provider: "omp" } }, {
+    readSubscription: async () => { reads += 1; return { auth: "subscription", status: "ready", identity: "account-model" }; },
+  });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  const before = await store.list();
+  reads = 0;
+  agents.set("a1", { provider: "omp", status: "running" });
+  advance(3 * 60 * MINUTE);
+  await resumer.tick();
+  await resumer.tick();
+  assert.deepEqual(sent, []);
+  assert.equal(reads, 0);
+  assert.deepEqual(await store.list(), before);
+  assert.deepEqual(await recorded(), []);
+
+  agents.set("a1", { provider: "omp" });
+  await resumer.tick();
+  assert.equal(sent.length, 1);
+  assert.deepEqual(await recorded(), ["a1 continued"]);
+});
+
+test("a message recorded only after its turn started still replaces the reservation when the turn stops", async () => {
+  const { api, sent, resumer, agents } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.setNote("a1", await pinOf(store, "a1"), "For the earlier request.");
+  await resumer.onTurnStarted({ id: "a1", provider: "omp" }, api);
+  assert.equal((await store.list()).length, 1, "the message was not recorded yet");
+
+  agents.set("a1", { provider: "omp", lastUserMessageAt: "2026-10-06T03:30:00.000Z" });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  const [job] = await store.list();
+  assert.equal(job?.baseline, "2026-10-06T03:30:00.000Z");
+  assert.equal(job?.note, undefined);
+  assert.deepEqual(await recorded(), ["a1 canceled/new_message"]);
+
+  advance(3 * 60 * MINUTE);
+  await resumer.tick();
+  assert.equal(sent.length, 1, "the new reservation continues");
+});
+
+test("a newer message seen only at fire time cancels the schedule", async () => {
+  const { api, sent, resumer, agents } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+
+  // The turn_started hook was missed (e.g. plugin reload); the snapshot still shows the message.
+  agents.set("a1", { provider: "omp", lastUserMessageAt: "2026-10-06T04:00:00.000Z" });
+  advance(3 * 60 * MINUTE);
+  await resumer.tick();
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await recorded(), ["a1 canceled/new_message"]);
+});
+
+test("an agent waiting for permission or starting is left alone", async () => {
+  for (const state of [
+    { pendingPermissions: [{ id: "p1" }] },
+    { attentionReason: "permission" },
+    { status: "initializing" },
+  ] as Array<Partial<PaseoAgent>>) {
+    const { api, sent, resumer, agents } = await setup({ a1: { provider: "omp" } });
+    await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+    agents.set("a1", { provider: "omp", ...state });
+    advance(3 * 60 * MINUTE);
+    await resumer.tick();
+    assert.deepEqual(sent, [], JSON.stringify(state));
+    clock = START;
+  }
+  assert.deepEqual(await recorded(), ["a1 canceled/permission", "a1 canceled/permission", "a1 canceled/agent_busy"]);
+});
+
+// Paseo releases an idle runtime after an hour and stores the agent as closed; a send
+// reopens its saved session. A daemon shutdown leaves agents closed the same way.
+test("a closed agent is continued at its reset", async () => {
+  const { api, sent, resumer, agents } = await setup({ a1: { provider: "omp" }, m1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.onTurnEnded(turnEnded("m1", "omp", { kind: "completed" }, closingNotice(ANTHROPIC_LIMIT)), api);
+  agents.set("a1", { provider: "omp", status: "closed" });
+  agents.set("m1", { provider: "omp", status: "closed" });
+  clock = new Date("2026-10-06T06:02:00.000Z");
+  await resumer.tick();
+  assert.deepEqual(sent.map((message) => message.agentId).sort(), ["a1", "m1"]);
+  assert.deepEqual((await recorded()).sort(), ["a1 continued", "m1 continued"]);
+});
+
+test("context-limit and ordinary errors are not scheduled", async () => {
+  const { api, resumer } = await setup({ a1: { provider: "omp" }, m1: { provider: "omp" } });
+  await resumer.onTurnEnded(
+    turnEnded("a1", "omp", failed("ChatGPT ran out of room in the model's context window. Start a new thread.")),
+    api,
+  );
+  await resumer.onTurnEnded(turnEnded("m1", "omp", failed("prompt is too long: 212000 tokens > 200000 maximum")), api);
+  await resumer.onTurnEnded(turnEnded("m1", "omp", failed("Anthropic run failed")), api);
+  await resumer.onTurnEnded(turnEnded("a1", "omp", { kind: "canceled", reason: "interrupted" }), api);
+  assert.deepEqual(await store.list(), []);
+});
+
+test("without a reset in the notice, the account's 5-hour usage window is used", async () => {
+  const usage = [
+    {
+      providerId: "anthropic",
+      displayName: `Anthropic (${MAIN_EMAIL})`,
+      windows: [
+        { id: "five_hour", label: "5-hour", usedPct: 100, resetsAt: "2026-10-06T04:30:12.345Z" },
+        { id: "seven_day", label: "Weekly", usedPct: 40, resetsAt: "2026-10-09T00:00:00.000Z" },
+      ],
+    },
+  ];
+  const { api, sent, resumer } = await setup({ m1: { provider: "omp" } }, { usage });
+  await resumer.onTurnEnded(turnEnded("m1", "omp", failed("Anthropic usage limit reached")), api);
+  assert.equal((await store.list())[0]?.dueAt, "2026-10-06T04:32:12.345Z");
+
+  clock = new Date("2026-10-06T04:32:12.345Z");
+  usage[0]!.windows[0]!.usedPct = 0;
+  await resumer.tick();
+  assert.equal(sent.length, 1);
+});
+
+test("only the usage entry of the agent's own account is used", async () => {
+  // Paseo lists every account it has seen; another agent's account may come first.
+  const usage = [
+    { providerId: "anthropic", displayName: `Anthropic (${SUB_EMAIL})`, windows: [{ id: "five_hour", label: "Session", usedPct: 100, resetsAt: "2026-10-06T04:00:00.000Z" }] },
+    { providerId: "anthropic", displayName: `Anthropic (${MAIN_EMAIL.toUpperCase()})`, windows: [{ id: "five_hour", label: "Session", usedPct: 100, resetsAt: "2026-10-06T04:30:00.000Z" }] },
+    { providerId: "openai-codex", displayName: "ChatGPT (other@example.com)", windows: [{ id: "five_hour", label: "5-hour", usedPct: 100, resetsAt: "2026-10-06T03:40:00.000Z" }] },
+    { providerId: "openai-codex", displayName: "ChatGPT (third@example.com)", windows: [{ id: "five_hour", label: "5-hour", usedPct: 100, resetsAt: "2026-10-06T04:50:00.000Z" }] },
+  ];
+  const { api, resumer } = await setup({ m1: { provider: "omp" }, a1: { provider: "omp-sub" } }, { usage, accounts: { "omp-sub": SUB_EMAIL } });
+  await resumer.onTurnEnded(turnEnded("m1", "omp", failed("Usage limit reached")), api);
+  await resumer.onTurnEnded(turnEnded("a1", "omp-sub", failed("Rate limit exceeded")), api);
+  const jobs = Object.fromEntries((await store.list()).map((job) => [job.agentId, job.resetAt]));
+  assert.deepEqual(jobs, { m1: "2026-10-06T04:30:00.000Z", a1: "2026-10-06T04:00:00.000Z" });
+});
+
+test("an account that cannot be identified falls back to the 15-minute recheck", async () => {
+  const usage = [{ providerId: "anthropic", displayName: `Anthropic (${MAIN_EMAIL})`, windows: [{ id: "five_hour", label: "5-hour", usedPct: 100, resetsAt: "2026-10-06T04:30:00.000Z" }] }];
+  const { api, resumer } = await setup({ m1: { provider: "omp" } }, { usage, accounts: { omp: null } });
+  await resumer.onTurnEnded(turnEnded("m1", "omp", failed("Anthropic usage limit reached")), api);
+  const [job] = await store.list();
+  assert.equal(job?.resetAt, null);
+  assert.equal(job?.dueAt, "2026-10-06T03:15:00.000Z", "unknown reset rechecks in 15 minutes");
+});
+
+test("an unknown reset rechecks in 15 minutes and follows a window that appeared", async () => {
+  const usage: FakeOptions["usage"] = [];
+  const { api, sent, resumer } = await setup({ a1: { provider: "omp" } }, { usage });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed("Rate limit exceeded")), api);
+  assert.equal((await store.list())[0]?.dueAt, "2026-10-06T03:15:00.000Z");
+
+  usage.push({ providerId: "openai-codex", displayName: `ChatGPT (${MAIN_EMAIL})`, windows: [{ id: "primary", label: "Session", usedPct: 100, resetsAt: "2026-10-06T05:00:00.000Z" }] });
+  advance(15 * MINUTE);
+  await resumer.tick();
+  assert.deepEqual(sent, []);
+  assert.equal((await store.list())[0]?.dueAt, "2026-10-06T05:02:00.000Z");
+
+  clock = new Date("2026-10-06T05:02:00.000Z");
+  usage[0]!.windows[0]!.usedPct = 0;
+  await resumer.tick();
+  assert.equal(sent.length, 1);
+});
+
+test("the schedule survives a restart and runs once a hook supplies the API", async () => {
+  const first = await setup({ a1: { provider: "omp" } });
+  await first.resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), first.api);
+
+  advance(5 * 60 * MINUTE);
+  const restarted = createResumer({ store: createJobStore(join(dir, "jobs.json")), now: () => clock, readSubscription: first.readSubscription });
+  await restarted.recover();
+  await restarted.tick();
+  assert.deepEqual(first.sent, [], "no API before a hook");
+
+  await restarted.attach(first.api);
+  assert.deepEqual(first.sent, [{ agentId: "a1", text: CONTINUE_PROMPT }]);
+});
+
+test("a continue that hits the limit again is rescheduled, a normal turn clears the job", async () => {
+  const { api, sent, resumer } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  advance(3 * 60 * MINUTE);
+  await resumer.tick();
+  assert.equal(sent.length, 1);
+
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  const [job] = await store.list();
+  assert.equal(job?.state, "pending");
+  assert.equal(job?.attempts, 1);
+
+  await resumer.onTurnEnded(turnEnded("a1", "omp", { kind: "completed" }), api);
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await recorded(), ["a1 continued", "a1 canceled/turn_finished"], "the second stop's reservation was still pending");
+});
+
+test("a turn that finishes on its own before the continue is recorded as canceled", async () => {
+  const { api, resumer } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.onTurnEnded(turnEnded("a1", "omp", { kind: "completed" }), api);
+  await resumer.onTurnEnded(turnEnded("a1", "omp", { kind: "completed" }), api);
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await recorded(), ["a1 canceled/turn_finished"]);
+});
+
+test("archiving an agent records its pending reservation, but not a continue already sent", async () => {
+  const { api, resumer } = await setup({ a1: { provider: "omp" }, a2: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.onTurnEnded(turnEnded("a2", "omp", failed(CHATGPT_LIMIT)), api);
+  await store.update("a2", (job) => job && { ...job, state: "sent" });
+  await resumer.forget("a1");
+  await resumer.forget("a2");
+  await resumer.forget("a3");
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await recorded(), ["a1 canceled/archived"]);
+});
+
+test("startup scan schedules a ChatGPT agent that hit its limit before the plugin ran", async () => {
+  const updatedAt = "2026-10-06T07:06:29.999Z";
+  clock = new Date("2026-10-06T07:10:00.000Z");
+  const notice =
+    "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at 6:51 PM.";
+  const { sent, resumer } = await setup({
+    c1: { provider: "omp", status: "error", lastError: notice, updatedAt },
+  });
+
+  const expected = new Date(updatedAt);
+  expected.setHours(18, 51, 0, 0);
+  if (expected.getTime() <= Date.parse(updatedAt)) expected.setDate(expected.getDate() + 1);
+  const [job] = await store.list();
+  assert.equal(job?.resetAt, expected.toISOString());
+  assert.equal(job?.dueAt, new Date(expected.getTime() + 2 * MINUTE).toISOString());
+
+  clock = new Date(expected.getTime() + 2 * MINUTE);
+  await resumer.tick();
+  assert.deepEqual(sent, [{ agentId: "c1", text: CONTINUE_PROMPT }]);
+});
+
+test("startup scan schedules a closed agent whose saved error is a limit notice", async () => {
+  // Paseo 0.21 releases the runtime of an agent left in `error` for an hour: the status becomes
+  // `closed` and the error stays on the record.
+  clock = new Date("2026-10-06T04:10:00.000Z");
+  const { sent, resumer, listCalls } = await setup({
+    c1: { provider: "omp", status: "closed", lastError: CHATGPT_LIMIT, updatedAt: "2026-10-06T02:30:00.000Z" },
+  });
+  assert.deepEqual(listCalls[0]?.filter?.statuses, ["idle", "error", "closed"]);
+
+  const [job] = await store.list();
+  assert.equal(job?.agentId, "c1");
+  assert.equal(job?.resetAt, "2026-10-06T04:30:00.000Z", "the reset counts from the stop, not from the scan");
+  assert.equal(job?.stoppedAt, "2026-10-06T02:30:00.000Z");
+
+  clock = new Date("2026-10-06T04:32:00.000Z");
+  await resumer.tick();
+  assert.deepEqual(sent, [{ agentId: "c1", text: CONTINUE_PROMPT }]);
+});
+
+test("startup scan leaves closed agents without a saved limit error, and never reads their timelines", async () => {
+  clock = new Date("2026-10-06T03:10:00.000Z");
+  const recent = "2026-10-06T03:05:00.000Z";
+  const waiting = {
+    id: "k1-waiting", agentId: "k1", provider: "omp", resetAt: null, dueAt: "2026-10-06T09:00:00.000Z",
+    baseline: "2026-10-06T02:00:00.000Z", attempts: 1, enabled: true, retries: 0, state: "pending" as const,
+  };
+  await store.update("k1", () => waiting);
+  const { timelineReads } = await setup(
+    {
+      // A closed agent that ended idle keeps no error; reading its timeline would reopen it on older Paseo.
+      m1: { provider: "omp", status: "closed", updatedAt: recent },
+      e1: { provider: "omp", status: "closed", lastError: "ChatGPT turn failed", updatedAt: recent },
+      a1: { provider: "omp", status: "closed", lastError: CHATGPT_LIMIT, updatedAt: recent, archivedAt: recent },
+      o1: { provider: "omp", status: "closed", lastError: CHATGPT_LIMIT, updatedAt: "2026-10-05T15:05:00.000Z" },
+      k1: { provider: "omp", status: "closed", lastError: CHATGPT_LIMIT, updatedAt: recent },
+    },
+    { timelines: { m1: closingNotice(ANTHROPIC_LIMIT) } },
+  );
+  assert.deepEqual(await store.list(), [waiting], "only the reservation that already existed remains");
+  assert.deepEqual(timelineReads, []);
+});
+
+test("startup scan leaves a closed agent whose last prompt is older than the window", async () => {
+  // Paseo moves a closed agent's updatedAt when it is marked read, renamed, labelled or
+  // restored, and keeps the error, so that time alone does not show the stop is recent.
+  clock = new Date("2026-10-06T03:10:00.000Z");
+  const { timelineReads } = await setup({
+    c1: { provider: "omp", status: "closed", lastError: CHATGPT_LIMIT, lastUserMessageAt: "2026-10-04T02:00:00.000Z", updatedAt: "2026-10-06T03:05:00.000Z" },
+    c2: { provider: "omp", status: "closed", lastError: CHATGPT_LIMIT, lastUserMessageAt: null, updatedAt: "2026-10-06T03:05:00.000Z" },
+  });
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(timelineReads, []);
+});
+
+test("startup scan plans a stop after a sent continue, counting it, but not over a pending reservation", async () => {
+  clock = new Date("2026-10-06T07:10:00.000Z");
+  const row = { agentId: "c1", provider: "omp", resetAt: null, dueAt: "2026-10-06T05:02:00.000Z", baseline: "2026-10-06T02:00:00.000Z", attempts: 1, enabled: true, retries: 0 };
+  await store.update("c1", () => ({ ...row, state: "sent" }));
+  await store.update("c3", () => ({ ...row, agentId: "c3", state: "sending" }));
+  const waiting = { ...row, id: "c2-waiting", agentId: "c2", dueAt: "2026-10-06T09:00:00.000Z", state: "pending" as const };
+  await store.update("c2", () => waiting);
+  const stopped = { provider: "omp", status: "error", lastError: CHATGPT_LIMIT, updatedAt: "2026-10-06T07:06:29.999Z" } as const;
+  await setup({ c1: stopped, c2: stopped, c3: stopped });
+  const jobs = await store.list();
+  const c1 = jobs.find((job) => job.agentId === "c1");
+  assert.deepEqual([c1?.state, c1?.attempts], ["pending", 2]);
+  assert.deepEqual(jobs.find((job) => job.agentId === "c2"), waiting);
+  assert.equal(jobs.find((job) => job.agentId === "c3")?.state, "sending", "nor over a continue being sent");
+});
+
+test("startup scan finds a Anthropic closing notice and ignores everything else", async () => {
+  clock = new Date("2026-10-06T03:10:00.000Z");
+  const recent = "2026-10-06T03:05:00.000Z";
+  await setup(
+    {
+      m1: { provider: "omp", status: "idle", updatedAt: recent },
+      s1: { provider: "omp-sub", status: "error", lastError: CHATGPT_LIMIT, updatedAt: recent },
+      e1: { provider: "omp", status: "error", lastError: "ChatGPT turn failed", updatedAt: recent },
+      o1: { provider: "omp", status: "error", lastError: CHATGPT_LIMIT, updatedAt: "2026-10-05T15:05:00.000Z" },
+      i1: { provider: "omp", status: "error", lastError: CHATGPT_LIMIT, updatedAt: "2026-10-05T15:15:00.000Z" },
+      p1: { provider: "omp", status: "error", lastError: CHATGPT_LIMIT, updatedAt: recent, attentionReason: "permission" },
+    },
+    {
+      timelines: { m1: closingNotice(ANTHROPIC_LIMIT), s1: closingNotice(ANTHROPIC_LIMIT) },
+      readSettings: async () => ({ ...DEFAULT_PROVIDER_SETTINGS, disabledProviders: ["omp-sub"] }),
+    },
+  );
+  const jobs = await store.list();
+  // s1's provider is turned off. o1 stopped 12h05m before the scan, i1 11h55m before: only the 12-hour window counts.
+  assert.deepEqual(jobs.map((job) => job.agentId), ["m1", "i1"]);
+  assert.equal(jobs[0]?.dueAt, "2026-10-06T06:02:00.000Z");
+});
+
+test("startup scan recovers unseen limit stops in background workspaces and sends to the existing agents", async () => {
+  clock = new Date("2026-10-06T03:10:00.000Z");
+  const updatedAt = "2026-10-06T03:05:00.000Z";
+  const { sent, resumer } = await setup({
+    c1: { provider: "omp", status: "error", lastError: CHATGPT_LIMIT, updatedAt },
+    m1: { provider: "omp", status: "idle", updatedAt },
+    off: { provider: "omp-sub", status: "error", lastError: ANTHROPIC_LIMIT, updatedAt },
+  }, {
+    backgroundAgents: ["c1", "m1", "off"],
+    timelines: { m1: closingNotice(ANTHROPIC_LIMIT) },
+    readSettings: async () => ({ ...DEFAULT_PROVIDER_SETTINGS, disabledProviders: ["omp-sub"] }),
+  });
+  assert.deepEqual((await store.list()).map((job) => job.agentId).sort(), ["c1", "m1"]);
+  clock = new Date("2026-10-06T06:02:00.000Z");
+  await resumer.tick();
+  await resumer.tick();
+  assert.deepEqual(sent.map((message) => message.agentId).sort(), ["c1", "m1"]);
+  assert.ok(sent.every((message) => message.text === CONTINUE_PROMPT));
+});
+
+test("startup scan does not hide unrelated discovery failures by retrying a narrower list", async () => {
+  const { listCalls } = await setup({
+    c1: { provider: "omp", status: "error", lastError: CHATGPT_LIMIT },
+  }, { listError: new Error("Connection lost") });
+  assert.equal(listCalls.length, 1);
+  assert.deepEqual(await store.list(), []);
+});
+
+/** The client's own class is not exported to plugins; the name is what a caller can see. */
+const daemonClosed = (message: string) => Object.assign(new Error(message), { name: "DaemonConnectionError" });
+
+test("a scan cut off by the daemon closing is information, and the tick after it still runs", async () => {
+  const dueJob = { version: 1, jobs: [{
+    agentId: "a1", provider: "omp", resetAt: null, dueAt: "2026-10-06T02:30:00.000Z",
+    baseline: "2026-10-06T02:00:00.000Z", attempts: 0, state: "pending",
+  }] };
+  for (const closed of [
+    daemonClosed("Transport not connected"),
+    new Error("Daemon client closed"),
+    new Error("Transport not connected (status: disconnected)"),
+  ]) {
+    await writeFile(join(dir, "jobs.json"), JSON.stringify(dueJob));
+    const errors: unknown[][] = [];
+    const lines: string[] = [];
+    const originalError = console.error, originalLog = console.log;
+    console.error = (...line: unknown[]) => { errors.push(line); };
+    console.log = (...args: unknown[]) => { lines.push(args.map(String).join(" ")); };
+    let sent: Array<{ agentId: string; text: string }>;
+    try {
+      ({ sent } = await setup({ a1: { provider: "omp" } }, { listError: closed }));
+    } finally {
+      console.error = originalError;
+      console.log = originalLog;
+    }
+    assert.deepEqual(errors, [], `${closed.message} is not an error`);
+    assert.equal(lines.some((line) => line.includes("startup scan stopped")), true, lines.join("\n"));
+    assert.equal(lines.some((line) => line.includes("failed")), false, lines.join("\n"));
+    assert.deepEqual(sent, [{ agentId: "a1", text: CONTINUE_PROMPT }], "the tick still runs");
+  }
+});
+
+/** Runs `body` with console.error and console.log captured. */
+async function capturingConsole<T>(body: () => Promise<T>): Promise<{ result: T; errors: unknown[][]; lines: string[] }> {
+  const errors: unknown[][] = [];
+  const lines: string[] = [];
+  const originalError = console.error, originalLog = console.log;
+  console.error = (...line: unknown[]) => { errors.push(line); };
+  console.log = (...args: unknown[]) => { lines.push(args.map(String).join(" ")); };
+  try {
+    return { result: await body(), errors, lines };
+  } finally {
+    console.error = originalError;
+    console.log = originalLog;
+  }
+}
+
+// A closed daemon connection says nothing about an agent, its workspace, its timeline or a send.
+// No read that fails because of it may decide, record or report anything; the operation stops.
+
+test("a workspace read cut off by the daemon closing plans nothing and is not an error", async () => {
+  const { errors, lines } = await capturingConsole(() => setup({
+    c1: { provider: "omp", status: "error", lastError: CHATGPT_LIMIT, workspaceId: "wks-bg" },
+  }, { backgroundWorkspaces: ["wks-bg"], workspaceError: daemonClosed("Transport not connected") }));
+  assert.deepEqual(errors, [], "a closed connection is not an error");
+  assert.deepEqual(await store.list(), [], "no reservation from a workspace that was never read");
+  assert.equal(lines.some((line) => line.includes("startup scan stopped")), true, lines.join("\n"));
+});
+
+test("a timeline read cut off by the daemon closing is not an error", async () => {
+  const { errors, lines } = await capturingConsole(() => setup({ m1: { provider: "omp" } }, {
+    timelines: { m1: closingNotice(ANTHROPIC_LIMIT) }, timelineError: new Error("Daemon client closed"),
+  }));
+  assert.deepEqual(errors, []);
+  assert.deepEqual(await store.list(), []);
+  assert.equal(lines.some((line) => line.includes("startup scan stopped")), true, lines.join("\n"));
+});
+
+test("a turn end whose reads are cut off by the daemon closing settles quietly and plans nothing", async () => {
+  const options: FakeOptions = {};
+  const { api, resumer } = await setup({ m1: { provider: "omp" } }, options);
+  options.timelineError = daemonClosed("Transport not connected");
+  const { errors } = await capturingConsole(() =>
+    resumer.onTurnEnded(turnEnded("m1", "omp", { kind: "completed" }, closingNotice(ANTHROPIC_LIMIT)), api));
+  assert.deepEqual(errors, []);
+  assert.deepEqual(await store.list(), []);
+});
+
+test("a due check cut off by the daemon closing leaves the reservation as it was", async () => {
+  await writeFile(join(dir, "jobs.json"), JSON.stringify({ version: 1, jobs: [{
+    agentId: "a1", provider: "omp", resetAt: null, dueAt: "2026-10-06T02:30:00.000Z",
+    baseline: "2026-10-06T02:00:00.000Z", attempts: 0, state: "pending",
+  }] }));
+  const { result: { sent }, errors } = await capturingConsole(() =>
+    setup({ a1: { provider: "omp" } }, { refreshError: daemonClosed("Transport not connected") }));
+  assert.deepEqual(errors, []);
+  assert.deepEqual(sent, []);
+  assert.deepEqual((await store.list()).map((job) => `${job.agentId} ${job.state}`), ["a1 pending"]);
+  assert.deepEqual(await recorded(), [], "nothing is recorded for a check that never finished");
+});
+
+test("a continue whose send is cut off by the daemon closing keeps its claim for the restart to drop", async () => {
+  await writeFile(join(dir, "jobs.json"), JSON.stringify({ version: 1, jobs: [{
+    agentId: "a1", provider: "omp", resetAt: null, dueAt: "2026-10-06T02:30:00.000Z",
+    baseline: "2026-10-06T02:00:00.000Z", attempts: 0, state: "pending",
+  }] }));
+  const { errors } = await capturingConsole(() =>
+    setup({ a1: { provider: "omp" } }, { sendError: new Error("Daemon client closed") }));
+  assert.deepEqual(errors, []);
+  assert.deepEqual((await store.list()).map((job) => `${job.agentId} ${job.state}`), ["a1 sending"]);
+  assert.deepEqual(await recorded(), [], "not recorded as could not be sent");
+  const restarted = createResumer({ store, history, now: () => clock });
+  await restarted.recover();
+  assert.deepEqual(await recorded(), ["a1 interrupted"]);
+});
+
+test("a rescan after turning background agents on, cut off by the daemon closing, is not an error", async () => {
+  const options: FakeOptions = {};
+  const { resumer } = await setup({}, options);
+  options.listError = daemonClosed("Transport not connected");
+  const { errors } = await capturingConsole(() => resumer.scanIfAttached());
+  assert.deepEqual(errors, []);
+});
+
+test("lists cut off by the daemon closing fail as requests and leave no unhandled rejection", async () => {
+  const options: FakeOptions = {};
+  const { api, resumer } = await setup({}, options);
+  options.providerSnapshot = () => { throw daemonClosed("Transport not connected"); };
+  options.refreshError = daemonClosed("Transport not connected");
+  await history.append({ agentId: "gone", provider: "omp", outcome: "continued", at: clock.toISOString() } as never);
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    // No reservation: nothing else would read the provider names.
+    await resumer.listScheduled(api).catch(() => undefined);
+    await resumer.listHistory(api).catch(() => undefined);
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+  assert.deepEqual(unhandled.map(String), []);
+});
+
+test("any other scan failure is still logged as an error", async () => {
+  const errors: unknown[][] = [];
+  const original = console.error;
+  console.error = (...line: unknown[]) => { errors.push(line); };
+  try {
+    await setup({ c1: { provider: "omp", status: "error", lastError: CHATGPT_LIMIT } }, { listError: new Error("Connection lost") });
+  } finally {
+    console.error = original;
+  }
+  assert.equal(errors.length, 1, JSON.stringify(errors));
+  assert.match(String(errors[0]![0]), /startup scan failed/);
+  assert.match(String(errors[0]![1]), /Connection lost/);
+});
+
+test("startup scan keeps a job that already exists", async () => {
+  clock = new Date("2026-10-06T03:10:00.000Z");
+  await store.update("c1", () => ({
+    agentId: "c1",
+    provider: "omp",
+    resetAt: null,
+    dueAt: "2026-10-06T03:20:00.000Z",
+    baseline: null,
+    attempts: 3,
+    state: "pending",
+    enabled: true,
+    retries: 0,
+  }));
+  await setup({ c1: { provider: "omp", status: "error", lastError: CHATGPT_LIMIT, updatedAt: "2026-10-06T03:05:00.000Z" } });
+  const [job] = await store.list();
+  assert.equal(job?.attempts, 3);
+  assert.equal(job?.dueAt, "2026-10-06T03:20:00.000Z");
+});
+
+test("a background agent gets no reservation while the background switch is off", async () => {
+  const { api, resumer } = await setup({ bg: { provider: "omp", background: true } });
+  await resumer.onTurnEnded(turnEnded("bg", "omp", failed(CHATGPT_LIMIT)), api);
+  assert.deepEqual(await store.list(), []);
+});
+
+test("with the background switch on, a background agent is reserved like any other", async () => {
+  const on = { ...DEFAULT_PROVIDER_SETTINGS, resumeBackground: true };
+  const { api, resumer } = await setup({ bg: { provider: "omp", background: true } }, { readSettings: async () => on });
+  await resumer.onTurnEnded(turnEnded("bg", "omp", failed(CHATGPT_LIMIT)), api);
+  const [job] = await store.list();
+  assert.equal(job?.background, true);
+  assert.equal(job?.dueAt, "2026-10-06T05:02:00.000Z");
+  const [shown] = await resumer.listScheduled(api);
+  assert.equal(shown?.background, true);
+});
+
+test("a background workspace counts like a background agent", async () => {
+  const settings = { ...DEFAULT_PROVIDER_SETTINGS };
+  const off = await setup({ w1: { provider: "omp", workspaceId: "wks-bg" } }, {
+    readSettings: async () => settings,
+    backgroundWorkspaces: ["wks-bg"],
+  });
+  await off.resumer.onTurnEnded(turnEnded("w1", "omp", failed(CHATGPT_LIMIT)), off.api);
+  assert.deepEqual(await store.list(), [], "no reservation while the switch is off");
+
+  const on = await setup({ w1: { provider: "omp", workspaceId: "wks-bg" } }, {
+    readSettings: async () => ({ ...settings, resumeBackground: true }),
+    backgroundWorkspaces: ["wks-bg"],
+  });
+  await on.resumer.onTurnEnded(turnEnded("w1", "omp", failed(CHATGPT_LIMIT)), on.api);
+  assert.equal((await store.list())[0]?.background, true);
+});
+
+test("the startup scan skips background agents while the switch is off and includes them when on", async () => {
+  const agents = {
+    bg: { provider: "omp", status: "error" as const, lastError: CHATGPT_LIMIT, background: true },
+    n: { provider: "omp", status: "error" as const, lastError: CHATGPT_LIMIT },
+  };
+  const off = await setup(agents, { readSettings: async () => ({ ...DEFAULT_PROVIDER_SETTINGS }) });
+  assert.deepEqual((await store.list()).map((job) => job.agentId), ["n"]);
+  assert.deepEqual(off.listCalls[0]?.filter?.includeBackground, true, "discovery stays inclusive");
+
+  for (const job of await store.list()) await store.update(job.agentId, () => null);
+  const on = await setup(agents, { readSettings: async () => ({ ...DEFAULT_PROVIDER_SETTINGS, resumeBackground: true }) });
+  assert.deepEqual((await store.list()).map((job) => job.agentId).sort(), ["bg", "n"]);
+  assert.deepEqual(on.listCalls[0]?.filter?.includeBackground, true);
+});
+
+test("the startup scan reads a workspace only for agents it could schedule", async () => {
+  const old = new Date(clock.getTime() - 13 * 3_600_000).toISOString();
+  const filtered = await setup({
+    old: { provider: "omp", status: "error", lastError: CHATGPT_LIMIT, updatedAt: old, workspaceId: "wks-1" },
+    busy: { provider: "omp", status: "error", lastError: CHATGPT_LIMIT, activeTurn: { turnId: "t", startedAt: null }, workspaceId: "wks-1" },
+    perm: { provider: "omp", status: "error", lastError: CHATGPT_LIMIT, attentionReason: "permission", workspaceId: "wks-1" },
+  }, { readSettings: async () => ({ ...DEFAULT_PROVIDER_SETTINGS }) });
+  assert.equal(filtered.workspaceReads(), 0, "filtered agents do not read their workspace");
+  assert.deepEqual(await store.list(), []);
+
+  const eligible = await setup({
+    ready: { provider: "omp", status: "error", lastError: CHATGPT_LIMIT, workspaceId: "wks-1" },
+  }, { readSettings: async () => ({ ...DEFAULT_PROVIDER_SETTINGS }) });
+  assert.ok(eligible.workspaceReads() >= 1, "a scanned agent's workspace decides the background gate");
+  assert.deepEqual((await store.list()).map((job) => job.agentId), ["ready"]);
+});
+
+test("turning the background switch off sweeps pending background rows and leaves the rest", async () => {
+  let settings = { ...DEFAULT_PROVIDER_SETTINGS, resumeBackground: true };
+  const { api, resumer } = await setup({
+    bg: { provider: "omp", background: true },
+    n: { provider: "omp" },
+  }, { readSettings: async () => settings });
+  await resumer.onTurnEnded(turnEnded("bg", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.onTurnEnded(turnEnded("n", "omp", failed(CHATGPT_LIMIT)), api);
+  assert.deepEqual((await store.list()).map((job) => [job.agentId, job.background]), [["bg", true], ["n", undefined]]);
+
+  settings = { ...DEFAULT_PROVIDER_SETTINGS };
+  await resumer.reconcileProviders();
+  assert.deepEqual((await store.list()).map((job) => job.agentId), ["n"]);
+  assert.deepEqual(await recorded(), ["bg canceled/background_off"]);
+});
+
+test("a due row saved without the background flag is canceled when its agent is background", async () => {
+  await writeFile(join(dir, "jobs.json"), JSON.stringify({ version: 1, jobs: [{
+    agentId: "bg", provider: "omp", resetAt: null, dueAt: "2026-10-06T02:30:00.000Z",
+    baseline: "2026-10-06T02:00:00.000Z", attempts: 0, state: "pending",
+  }] }));
+  const { sent } = await setup({ bg: { provider: "omp", background: true } }, { readSettings: async () => ({ ...DEFAULT_PROVIDER_SETTINGS }) });
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await recorded(), ["bg canceled/background_off"]);
+});
+
+test("the due check cancels a background row while its agent is in a turn", async () => {
+  let settings = { ...DEFAULT_PROVIDER_SETTINGS, resumeBackground: true };
+  const { api, sent, resumer } = await setup({ bg: { provider: "omp", background: true, status: "running" } }, {
+    readSettings: async () => settings,
+  });
+  await resumer.onTurnEnded(turnEnded("bg", "omp", failed(CHATGPT_LIMIT)), api);
+  const [job] = await store.list();
+  assert.equal(job?.background, true);
+  // The switch is off without a sweep: the due check itself has to see it.
+  settings = { ...DEFAULT_PROVIDER_SETTINGS };
+  clock = new Date(job!.dueAt);
+  await resumer.tick();
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await recorded(), ["bg canceled/background_off"]);
+});
+
+test("the due check cancels a background row that is turned off instead of skipping it", async () => {
+  let settings = { ...DEFAULT_PROVIDER_SETTINGS, resumeBackground: true };
+  const { api, resumer } = await setup({ bg: { provider: "omp", background: true } }, { readSettings: async () => settings });
+  await resumer.onTurnEnded(turnEnded("bg", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.setEnabled("bg", await pinOf(store, "bg"), false);
+  settings = { ...DEFAULT_PROVIDER_SETTINGS };
+  clock = new Date((await store.list())[0]!.dueAt);
+  await resumer.tick();
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await recorded(), ["bg canceled/background_off"]);
+});
+
+test("the due check cancels a background row even when its agent is gone", async () => {
+  let settings = { ...DEFAULT_PROVIDER_SETTINGS, resumeBackground: true };
+  const { api, agents, resumer } = await setup({ bg: { provider: "omp", background: true } }, { readSettings: async () => settings });
+  await resumer.onTurnEnded(turnEnded("bg", "omp", failed(CHATGPT_LIMIT)), api);
+  agents.delete("bg");
+  settings = { ...DEFAULT_PROVIDER_SETTINGS };
+  clock = new Date((await store.list())[0]!.dueAt);
+  await resumer.tick();
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await recorded(), ["bg canceled/background_off"]);
+});
+
+test("the due check reads a row without the background flag from its background workspace before a turn", async () => {
+  await writeFile(join(dir, "jobs.json"), JSON.stringify({ version: 1, jobs: [{
+    agentId: "w1", provider: "omp", resetAt: null, dueAt: "2026-10-06T02:30:00.000Z",
+    baseline: "2026-10-06T02:00:00.000Z", attempts: 0, state: "pending",
+  }] }));
+  const { sent } = await setup({ w1: { provider: "omp", status: "running", workspaceId: "wks-bg" } }, {
+    readSettings: async () => ({ ...DEFAULT_PROVIDER_SETTINGS }), backgroundWorkspaces: ["wks-bg"],
+  });
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await recorded(), ["w1 canceled/background_off"]);
+});
+
+test("Resume now cancels a background row while its agent is in a turn", async () => {
+  let settings = { ...DEFAULT_PROVIDER_SETTINGS, resumeBackground: true };
+  const { api, sent, resumer } = await setup({ bg: { provider: "omp", background: true, status: "running" } }, {
+    readSettings: async () => settings,
+  });
+  await resumer.onTurnEnded(turnEnded("bg", "omp", failed(CHATGPT_LIMIT)), api);
+  settings = { ...DEFAULT_PROVIDER_SETTINGS };
+  assert.deepEqual(await resumer.resumeNow(api, "bg", await pinOf(store, "bg")), { result: "canceled", reason: "background_off" });
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await recorded(), ["bg canceled/background_off (manual)"]);
+});
+
+test("enabling the background switch rescans only once the API is attached", async () => {
+  let settings = { ...DEFAULT_PROVIDER_SETTINGS };
+  const agents = { bg: { provider: "omp", status: "error" as const, lastError: CHATGPT_LIMIT, background: true } };
+  const { resumer } = await setup(agents, { readSettings: async () => settings });
+  assert.deepEqual(await store.list(), [], "the startup scan skipped it while off");
+
+  const detached = createResumer({ store: createJobStore(join(dir, "detached.json")), readSettings: async () => settings });
+  settings = { ...DEFAULT_PROVIDER_SETTINGS, resumeBackground: true };
+  await detached.scanIfAttached();
+  const detachedStore = createJobStore(join(dir, "detached.json"));
+  assert.deepEqual(await detachedStore.list(), [], "nothing is scanned before the API attaches");
+
+  await resumer.scanIfAttached();
+  assert.deepEqual((await store.list()).map((job) => job.agentId), ["bg"]);
+});
+
+test("a workspace that cannot be read leaves the agent's own flag to decide, logged once", async () => {
+  const on = { ...DEFAULT_PROVIDER_SETTINGS, resumeBackground: true };
+  const errors: unknown[][] = [];
+  const original = console.error;
+  console.error = (...line: unknown[]) => { errors.push(line); };
+  let result;
+  try {
+    result = await setup({
+      bg: { provider: "omp", background: true, workspaceId: "wks-1" },
+      plain: { provider: "omp", workspaceId: "wks-1" },
+      other: { provider: "omp", workspaceId: "wks-1" },
+    }, { readSettings: async () => on, workspaceFailure: true });
+    for (const id of ["bg", "plain", "other"]) {
+      await result.resumer.onTurnEnded(turnEnded(id, "omp", failed(CHATGPT_LIMIT)), result.api);
+    }
+  } finally {
+    console.error = original;
+  }
+  assert.deepEqual((await store.list()).map((job) => [job.agentId, job.background]), [["bg", true], ["plain", undefined], ["other", undefined]]);
+  assert.equal(errors.length, 1, JSON.stringify(errors));
+  assert.match(String(errors[0]![0]), /could not read workspace wks-1/);
+});
+
+test("a job turned off is skipped at its time and leaves the list", async () => {
+  const { api, sent, resumer } = await setup({ a1: { provider: "omp", title: "Fix login", workspaceId: "background-workspace" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  const [shown] = await resumer.listScheduled(api);
+  assert.equal(shown?.title, "Fix login");
+  assert.equal(shown?.workspaceId, "background-workspace", "composer placement follows the agent's workspace");
+  assert.equal(shown?.enabled, true, "scheduled jobs start turned on");
+
+  assert.equal(await resumer.setEnabled("a1", await pinOf(store, "a1", shown!.dueAt), false), true);
+  assert.equal((await resumer.listScheduled(api))[0]?.enabled, false);
+
+  advance(3 * 60 * MINUTE);
+  await resumer.tick();
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await resumer.listScheduled(api), []);
+  assert.deepEqual(await recorded(), ["a1 skipped"]);
+  const [row] = await resumer.listHistory(api);
+  assert.equal(row?.title, "Fix login", "the live agent names a result recorded without a title");
+  assert.equal(row?.workspaceId, "background-workspace");
+});
+
+test("a job turned back on before its time still continues", async () => {
+  const { api, sent, resumer } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  const dueAt = (await store.list())[0]!.dueAt;
+  await resumer.setEnabled("a1", await pinOf(store, "a1", dueAt), false);
+  await resumer.setEnabled("a1", await pinOf(store, "a1", dueAt), true);
+  await resumer.setAllEnabled(false, [{ agentId: "a1", ...(await pinOf(store, "a1", dueAt)) }]);
+  await resumer.setAllEnabled(true, [{ agentId: "a1", ...(await pinOf(store, "a1", dueAt)) }]);
+  assert.deepEqual(await recorded(), [], "toggles are not results");
+  advance(3 * 60 * MINUTE);
+  await resumer.tick();
+  assert.equal(sent.length, 1);
+  assert.deepEqual(await recorded(), ["a1 continued"]);
+});
+
+test("a turned-off job is still canceled by a manual message", async () => {
+  const { api, resumer, agents } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.setEnabled("a1", await pinOf(store, "a1", (await store.list())[0]!.dueAt), false);
+  agents.set("a1", { provider: "omp", lastUserMessageAt: "2026-10-06T04:00:00.000Z" });
+  await resumer.onTurnStarted({ id: "a1", provider: "omp" }, api);
+  assert.deepEqual(await resumer.listScheduled(api), []);
+});
+
+test("toggling a job that ran or changed reports no change", async () => {
+  const { api, resumer } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  const dueAt = (await store.list())[0]!.dueAt;
+  assert.equal(await resumer.setEnabled("a1", await pinOf(store, "a1", "2026-10-06T09:00:00.000Z"), false), false, "stale dueAt");
+  advance(3 * 60 * MINUTE);
+  await resumer.tick();
+  assert.equal(await resumer.setEnabled("a1", await pinOf(store, "a1", dueAt), false), false, "already sent");
+  assert.equal(await resumer.setEnabled("missing", await pinOf(store, "missing", dueAt), false), false);
+});
+
+test("jobs saved before the toggle existed load as turned on", async () => {
+  const { writeFile } = await import("node:fs/promises");
+  const legacy = { agentId: "a1", provider: "omp", resetAt: null, dueAt: "2026-10-06T03:15:00.000Z", baseline: null, attempts: 0, state: "pending" };
+  await writeFile(join(dir, "jobs.json"), JSON.stringify({ version: 1, jobs: [legacy] }));
+  assert.equal((await store.list())[0]?.enabled, true);
+});
+
+/** This host resumes only through the main provider, `omp`. */
+const LOCAL_PROVIDERS: ProviderSettings = { ...DEFAULT_PROVIDER_SETTINGS, disabledProviders: ["omp-reserve", "omp-sub"] };
+const MAIN_OFF: ProviderSettings = { ...DEFAULT_PROVIDER_SETTINGS, disabledProviders: ["omp"] };
+
+test("with only the main provider on, only it resumes, using its own account windows", async () => {
+  const usage = [
+    { providerId: "anthropic", displayName: `Anthropic (${SUB_EMAIL})`, windows: [{ id: "five_hour", usedPct: 100, resetsAt: "2026-10-06T04:00:00.000Z" }] },
+    { providerId: "anthropic", displayName: `Anthropic (${MAIN_EMAIL})`, windows: [{ id: "seven_day", usedPct: 100, resetsAt: "2026-10-09T00:00:00.000Z" }] },
+  ];
+  const { api, sent, resumer } = await setup({
+    m1: { provider: "omp" }, c1: { provider: "omp-reserve" }, s1: { provider: "omp-sub" },
+  }, {
+    readSettings: async () => LOCAL_PROVIDERS,
+    accounts: { "omp-sub": SUB_EMAIL },
+    usage,
+  });
+  for (const [id, provider] of [["m1", "omp"], ["c1", "omp-reserve"], ["s1", "omp-sub"]]) {
+    await resumer.onTurnEnded(turnEnded(id!, provider!, failed("Usage limit reached")), api);
+  }
+  const [job] = await store.list();
+  assert.equal((await store.list()).length, 1);
+  assert.equal(job?.agentId, "m1");
+  assert.equal(job?.dueAt, "2026-10-09T00:02:00.000Z");
+  advance(Date.parse(job!.dueAt) - clock.getTime());
+  usage[1]!.windows[0]!.usedPct = 0;
+  await resumer.tick();
+  assert.deepEqual(sent.map((message) => message.agentId), ["m1"]);
+});
+
+test("startup recovery understands the main provider's closing notice", async () => {
+  await setup({ m1: { provider: "omp" } }, {
+    readSettings: async () => LOCAL_PROVIDERS,
+    timelines: { m1: closingNotice(ANTHROPIC_LIMIT) },
+  });
+  assert.equal((await store.list())[0]?.dueAt, "2026-10-06T06:02:00.000Z");
+});
+
+test("turning a provider off cancels its pending reservations, including ones turned off in the list", async () => {
+  let selection = DEFAULT_PROVIDER_SETTINGS;
+  const { api, sent, resumer } = await setup(
+    { m1: { provider: "omp" }, m2: { provider: "omp" }, c1: { provider: "omp-reserve" } },
+    { readSettings: async () => selection },
+  );
+  await resumer.onTurnEnded(turnEnded("m1", "omp", failed(ANTHROPIC_LIMIT)), api);
+  await resumer.onTurnEnded(turnEnded("m2", "omp", failed(ANTHROPIC_LIMIT)), api);
+  await resumer.onTurnEnded(turnEnded("c1", "omp-reserve", failed(CHATGPT_LIMIT)), api);
+  const m2 = (await store.list()).find((job) => job.agentId === "m2")!;
+  assert.equal(await resumer.setEnabled("m2", await pinOf(store, "m2", m2.dueAt), false), true);
+  selection = MAIN_OFF;
+  await resumer.reconcileProviders();
+  await resumer.reconcileProviders();
+  assert.deepEqual((await store.list()).map((job) => job.agentId), ["c1"]);
+  selection = DEFAULT_PROVIDER_SETTINGS;
+  advance(24 * 60 * MINUTE);
+  await resumer.tick();
+  assert.deepEqual(sent.map((message) => message.agentId), ["c1"]);
+  assert.deepEqual(await recorded(), ["m1 canceled/provider_off", "m2 canceled/provider_off", "c1 continued"]);
+});
+
+test("turning a provider back on restores nothing; its next limit stop is scheduled", async () => {
+  let selection = MAIN_OFF;
+  const { api, resumer } = await setup({ m1: { provider: "omp" } }, { readSettings: async () => selection });
+  await resumer.onTurnEnded(turnEnded("m1", "omp", failed(ANTHROPIC_LIMIT)), api);
+  assert.deepEqual(await store.list(), []);
+  selection = DEFAULT_PROVIDER_SETTINGS;
+  await resumer.reconcileProviders();
+  assert.deepEqual(await store.list(), []);
+  await resumer.onTurnEnded(turnEnded("m1", "omp", failed(ANTHROPIC_LIMIT)), api);
+  assert.equal((await store.list())[0]?.agentId, "m1");
+});
+
+test("a reservation whose provider no longer runs a supported CLI is canceled at its time", async () => {
+  const { api, sent, resumer } = await setup({ r1: { provider: "omp-reserve" } });
+  await resumer.onTurnEnded(turnEnded("r1", "omp-reserve", failed(CHATGPT_LIMIT)), api);
+  const config = api.config.get;
+  api.config.get = async () => {
+    const current = await config();
+    return { ...current, config: { ...current.config, providers: { ...current.config.providers, "omp-reserve": { extends: "other" } } } } as Awaited<ReturnType<typeof config>>;
+  };
+  advance(24 * 60 * MINUTE);
+  await resumer.tick();
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await recorded(), ["r1 canceled/unsupported_cli"]);
+});
+
+test("saving with a provider turned off cancels its reservations", async () => {
+  let selection = LOCAL_PROVIDERS;
+  const { api, sent, resumer } = await setup({ m1: { provider: "omp" } }, { readSettings: async () => selection });
+  await resumer.onTurnEnded(turnEnded("m1", "omp", failed(ANTHROPIC_LIMIT)), api);
+  selection = MAIN_OFF;
+  await resumer.reconcileProviders();
+  assert.deepEqual(await store.list(), []);
+  advance(24 * 60 * MINUTE);
+  await resumer.tick();
+  assert.deepEqual(sent, []);
+});
+
+test("delivery checks the latest settings even when a settings notification was missed", async () => {
+  let selection = LOCAL_PROVIDERS;
+  const { api, sent, resumer } = await setup({ m1: { provider: "omp" } }, { readSettings: async () => selection });
+  await resumer.onTurnEnded(turnEnded("m1", "omp", failed(ANTHROPIC_LIMIT)), api);
+  selection = MAIN_OFF;
+  advance(3 * 60 * MINUTE + 2 * MINUTE);
+  await resumer.tick();
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await recorded(), ["m1 canceled/provider_off"]);
+});
+
+test("unreadable settings pause saved jobs and never fall back to the defaults", async () => {
+  let selection: ProviderSettings | null = LOCAL_PROVIDERS;
+  const { api, sent, resumer } = await setup({ m1: { provider: "omp" }, c1: { provider: "omp-reserve" } }, { readSettings: async () => selection });
+  await resumer.onTurnEnded(turnEnded("m1", "omp", failed(ANTHROPIC_LIMIT)), api);
+  selection = null;
+  await resumer.onTurnEnded(turnEnded("c1", "omp-reserve", failed(ANTHROPIC_LIMIT)), api);
+  await resumer.reconcileProviders();
+  advance(3 * 60 * MINUTE + 2 * MINUTE);
+  await resumer.tick();
+  assert.equal(sent.length, 0);
+  assert.equal((await store.list())[0]?.agentId, "m1");
+  assert.deepEqual(await recorded(), []);
+  selection = LOCAL_PROVIDERS;
+  await resumer.tick();
+  assert.deepEqual(sent.map((message) => message.agentId), ["m1"]);
+});
+
+test("the provider's switch is checked again if it changes while the due agent is loaded", async () => {
+  let selection = LOCAL_PROVIDERS;
+  const { api, sent, resumer } = await setup({ m1: { provider: "omp" } }, { readSettings: async () => selection });
+  await resumer.onTurnEnded(turnEnded("m1", "omp", failed(ANTHROPIC_LIMIT)), api);
+  const originalRef = api.agents.ref;
+  api.agents.ref = (id) => {
+    const handle = originalRef(id);
+    return Object.assign(handle, {
+      refresh: async () => {
+        selection = MAIN_OFF;
+        return { agent: { id, provider: "omp", status: "idle", lastUserMessageAt: "2026-10-06T02:00:00.000Z", pendingPermissions: [] }, project: null };
+      },
+    });
+  };
+  advance(3 * 60 * MINUTE + 2 * MINUTE);
+  await resumer.tick();
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await store.list(), []);
+});
+
+test("a weekly window still used up at send time postpones the continue to its reset", async () => {
+  const usage: FakeOptions["usage"] = [{
+    providerId: "anthropic", displayName: `Anthropic (${MAIN_EMAIL})`,
+    windows: [
+      { id: "five_hour", label: "Session", usedPct: 10, resetsAt: "2026-10-06T08:00:00.000Z" },
+      { id: "seven_day", label: "Weekly", usedPct: 90, resetsAt: "2026-10-09T00:00:00.000Z" },
+    ],
+  }];
+  const { api, sent, resumer } = await setup({ m1: { provider: "omp" } }, { usage });
+  await resumer.onTurnEnded(turnEnded("m1", "omp", { kind: "completed" }, closingNotice(ANTHROPIC_LIMIT)), api);
+  assert.equal((await store.list())[0]?.dueAt, "2026-10-06T06:02:00.000Z", "the notice decides the first time");
+  usage[0]!.windows[1]!.usedPct = 100;
+
+  clock = new Date("2026-10-06T06:02:00.000Z");
+  await resumer.tick();
+  assert.deepEqual(sent, []);
+  const [job] = await store.list();
+  assert.equal(job?.resetAt, "2026-10-09T00:00:00.000Z");
+  assert.equal(job?.dueAt, "2026-10-09T00:02:00.000Z");
+  assert.equal(job?.attempts, 0, "a postponement is not a retry");
+  assert.equal(job?.enabled, true);
+  assert.equal(job?.state, "pending");
+  assert.deepEqual(await recorded(), [], "a postponement is not a result");
+
+  usage[0]!.windows[1]!.usedPct = 0;
+  clock = new Date("2026-10-09T00:02:00.000Z");
+  await resumer.tick();
+  await resumer.tick();
+  assert.deepEqual(sent, [{ agentId: "m1", text: CONTINUE_PROMPT }]);
+});
+
+test("a ChatGPT 5-hour window still used up at send time postpones the continue to its reset", async () => {
+  const usage: FakeOptions["usage"] = [{
+    providerId: "openai-codex", displayName: `ChatGPT (${MAIN_EMAIL})`,
+    windows: [{ id: "five_hour", label: "5-hour", usedPct: 100, resetsAt: "2026-10-06T07:30:00.000Z" }],
+  }];
+  const { api, sent, resumer } = await setup({ a1: { provider: "omp" } }, { usage });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+
+  clock = new Date("2026-10-06T05:02:00.000Z");
+  await resumer.tick();
+  assert.deepEqual(sent, []);
+  const [job] = await store.list();
+  assert.equal(job?.resetAt, "2026-10-06T07:30:00.000Z");
+  assert.equal(job?.dueAt, "2026-10-06T07:32:00.000Z");
+
+  clock = new Date("2026-10-06T07:32:00.000Z");
+  usage[0]!.windows[0]!.usedPct = 0;
+  await resumer.tick();
+  assert.equal(sent.length, 1, "the window has renewed by its own reset");
+});
+
+test("a 5-hour window that renews later but is not used up does not hold the continue", async () => {
+  const usage = [{
+    providerId: "openai-codex", displayName: `ChatGPT (${MAIN_EMAIL})`,
+    windows: [{ id: "five_hour", label: "5-hour", usedPct: 99, resetsAt: "2026-10-06T09:00:00.000Z" }],
+  }];
+  const { api, sent, resumer } = await setup({ a1: { provider: "omp" } }, { usage });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  clock = new Date("2026-10-06T05:02:00.000Z");
+  await resumer.tick();
+  assert.equal(sent.length, 1);
+});
+
+test("missing, unavailable and other-account usage hold the continue", async () => {
+  const exhausted = [{ id: "five_hour", label: "5-hour", usedPct: 100, resetsAt: "2026-10-06T09:00:00.000Z" }];
+  for (const [name, usage] of [
+    ["no entries", []],
+    ["unavailable", [{ providerId: "openai-codex", displayName: `ChatGPT (${MAIN_EMAIL})`, status: "unavailable", windows: exhausted }]],
+    ["another account", [{ providerId: "openai-codex", displayName: "ChatGPT (other@example.com)", windows: exhausted }]],
+  ] as Array<[string, FakeOptions["usage"]]>) {
+    clock = START;
+    const { api, sent, resumer } = await setup({ a1: { provider: "omp" } }, { usage });
+    await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+    clock = new Date("2026-10-06T05:02:00.000Z");
+    await resumer.tick();
+    assert.equal(sent.length, 0, name);
+    assert.equal((await store.list())[0]?.waiting, "usage");
+    await store.update("a1", () => null);
+  }
+});
+
+test("a job turned off or replaced while usage is read is neither postponed nor sent", async () => {
+  const usage = [{
+    providerId: "openai-codex", displayName: `ChatGPT (${MAIN_EMAIL})`,
+    windows: [{ id: "five_hour", label: "5-hour", usedPct: 10, resetsAt: "2026-10-06T07:30:00.000Z" }],
+  }];
+  const replacement = {
+    agentId: "a1", provider: "omp", resetAt: "2026-10-06T08:00:00.000Z", dueAt: "2026-10-06T08:02:00.000Z",
+    baseline: "2026-10-06T02:00:00.000Z", attempts: 0, state: "pending" as const, enabled: true, retries: 0,
+  };
+  for (const [name, change] of [
+    ["turned off", async (resumer: ReturnType<typeof createResumer>) => {
+      await resumer.setEnabled("a1", await pinOf(store, "a1", "2026-10-06T05:02:00.000Z"), false);
+    }],
+    ["replaced", async () => {
+      await store.update("a1", () => replacement);
+    }],
+  ] as Array<[string, (resumer: ReturnType<typeof createResumer>) => Promise<void>]>) {
+    clock = START;
+    let concurrent: (() => Promise<void>) | undefined;
+    const { api, sent, resumer } = await setup({ a1: { provider: "omp" } }, {
+      usage,
+      duringListUsage: async () => {
+        const run = concurrent;
+        concurrent = undefined;
+        await run?.();
+      },
+    });
+    usage[0]!.windows[0]!.usedPct = 10;
+    await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+    usage[0]!.windows[0]!.usedPct = 100;
+    concurrent = () => change(resumer);
+    clock = new Date("2026-10-06T05:02:00.000Z");
+    await resumer.tick();
+    assert.deepEqual(sent, [], name);
+    const [job] = await store.list();
+    assert.notEqual(job?.dueAt, "2026-10-06T07:32:00.000Z", name);
+    assert.deepEqual(await recorded(), [], name);
+    await store.update("a1", () => null);
+  }
+});
+
+test("rescheduling moves only the due time and turns the job on", async () => {
+  const { api, resumer } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.setEnabled("a1", await pinOf(store, "a1", "2026-10-06T05:02:00.000Z"), false);
+  const before = (await store.list())[0]!;
+
+  const result = await resumer.reschedule("a1", await pinOf(store, "a1", "2026-10-06T05:02:00.000Z"), "2026-10-06T07:00:00.000Z");
+
+  assert.deepEqual(result, { changed: true, dueAt: "2026-10-06T07:00:00.000Z" });
+  assert.deepEqual((await store.list())[0], { ...before, dueAt: "2026-10-06T07:00:00.000Z", enabled: true, userChosenTime: true });
+  assert.deepEqual(await recorded(), [], "a time change is not a result");
+});
+
+test("a rescheduled job continues once, at its new time", async () => {
+  const { api, sent, resumer } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.reschedule("a1", await pinOf(store, "a1", "2026-10-06T05:02:00.000Z"), "2026-10-06T05:30:00.000Z");
+
+  clock = new Date("2026-10-06T05:29:00.000Z");
+  await resumer.tick();
+  assert.deepEqual(sent, [], "not at the old time");
+
+  clock = new Date("2026-10-06T05:30:00.000Z");
+  await resumer.tick();
+  await resumer.tick();
+  assert.deepEqual(sent, [{ agentId: "a1", text: CONTINUE_PROMPT }]);
+});
+
+test("rescheduling before the reset or more than a week out is refused with the reason", async () => {
+  const { api, resumer } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  const dueAt = "2026-10-06T05:02:00.000Z";
+
+  assert.deepEqual(await resumer.reschedule("a1", await pinOf(store, "a1", dueAt), "2026-10-06T05:01:00.000Z"), {
+    changed: false,
+    reason: "too-early",
+    earliest: "2026-10-06T05:02:00.000Z",
+  });
+  assert.deepEqual(await resumer.reschedule("a1", await pinOf(store, "a1", dueAt), "2026-10-13T04:01:00.000Z"), { changed: false, reason: "too-late" });
+  assert.equal((await store.list())[0]?.dueAt, dueAt, "a refused time leaves the job alone");
+
+  assert.equal((await resumer.reschedule("a1", await pinOf(store, "a1", dueAt), "2026-10-13T04:00:00.000Z")).changed, true, "7 days + 1 hour is allowed");
+});
+
+test("without a known reset, the earliest new time is a minute from now", async () => {
+  const { resumer } = await setup({});
+  await store.update("a1", () => ({
+    agentId: "a1", provider: "omp", resetAt: null, dueAt: "2026-10-06T03:15:00.000Z",
+    baseline: null, attempts: 0, state: "pending", enabled: true, retries: 0,
+  }));
+
+  assert.deepEqual(await resumer.reschedule("a1", await pinOf(store, "a1", "2026-10-06T03:15:00.000Z"), "2026-10-06T03:00:30.000Z"), {
+    changed: false,
+    reason: "too-early",
+    earliest: "2026-10-06T03:01:00.000Z",
+  });
+  assert.equal((await resumer.reschedule("a1", await pinOf(store, "a1", "2026-10-06T03:15:00.000Z"), "2026-10-06T03:01:00.000Z")).changed, true);
+});
+
+test("a reset with seconds is refused before its first whole minute and accepted at it", async () => {
+  const { resumer } = await setup({});
+  const dueAt = "2026-10-06T03:07:27.000Z";
+  await store.update("a1", () => ({
+    agentId: "a1", provider: "omp", resetAt: "2026-10-06T03:05:27.000Z", dueAt,
+    baseline: null, attempts: 0, state: "pending", enabled: true, retries: 0,
+  }));
+
+  assert.deepEqual(await resumer.reschedule("a1", await pinOf(store, "a1", dueAt), "2026-10-06T03:07:00.000Z"), {
+    changed: false,
+    reason: "too-early",
+    earliest: "2026-10-06T03:08:00.000Z",
+  });
+  assert.deepEqual(await resumer.reschedule("a1", await pinOf(store, "a1", dueAt), "2026-10-06T03:08:00.000Z"), {
+    changed: true,
+    dueAt: "2026-10-06T03:08:00.000Z",
+  });
+  assert.equal((await store.list())[0]?.dueAt, "2026-10-06T03:08:00.000Z");
+});
+
+test("rescheduling a job that moved, ran, or is being sent reports why nothing changed", async () => {
+  const { api, resumer } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  const shown = "2026-10-06T05:02:00.000Z";
+  const plusTen = "2026-10-06T05:12:00.000Z";
+
+  assert.equal((await resumer.reschedule("a1", await pinOf(store, "a1", shown), plusTen)).changed, true);
+  assert.deepEqual(await resumer.reschedule("a1", await pinOf(store, "a1", shown), plusTen), { changed: false, reason: "changed" }, "a second +10m from the same screen");
+  assert.deepEqual(await resumer.reschedule("missing", await pinOf(store, "missing", shown), plusTen), { changed: false, reason: "changed" });
+
+  await store.update("a1", (job) => job && { ...job, state: "sending" });
+  assert.deepEqual(await resumer.reschedule("a1", await pinOf(store, "a1", plusTen), "2026-10-06T05:22:00.000Z"), { changed: false, reason: "sending" });
+
+  await store.update("a1", (job) => job && { ...job, state: "sent" });
+  assert.deepEqual(await resumer.reschedule("a1", await pinOf(store, "a1", plusTen), "2026-10-06T05:22:00.000Z"), { changed: false, reason: "changed" });
+});
+
+test("after rescheduling, the toggle follows the new time", async () => {
+  const { api, sent, resumer } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.reschedule("a1", await pinOf(store, "a1", "2026-10-06T05:02:00.000Z"), "2026-10-06T05:30:00.000Z");
+
+  assert.equal(await resumer.setEnabled("a1", await pinOf(store, "a1", "2026-10-06T05:02:00.000Z"), false), false, "old time");
+  assert.equal(await resumer.setEnabled("a1", await pinOf(store, "a1", "2026-10-06T05:30:00.000Z"), false), true);
+
+  clock = new Date("2026-10-06T05:30:00.000Z");
+  await resumer.tick();
+  assert.deepEqual(sent, []);
+});
+
+test("turning all off or on changes only the pending jobs the screen showed", async () => {
+  const { api, resumer } = await setup({ a1: { provider: "omp" }, a2: { provider: "omp" }, a3: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.onTurnEnded(turnEnded("a2", "omp", failed(CHATGPT_LIMIT)), api);
+  const shown = (await resumer.listScheduled(api)).map(({ agentId, id, dueAt }) => ({ agentId, id, dueAt }));
+  await store.update("a2", (job) => job && { ...job, state: "sending" });
+  await resumer.onTurnEnded(turnEnded("a3", "omp", failed(CHATGPT_LIMIT)), api);
+
+  assert.equal(await resumer.setAllEnabled(false, shown), 1);
+  const enabled = async () => Object.fromEntries((await store.list()).map((job) => [job.agentId, job.enabled]));
+  assert.deepEqual(await enabled(), { a1: false, a2: true, a3: true }, "a sending job and one scheduled after the screen loaded stay on");
+
+  assert.equal(await resumer.setAllEnabled(true, shown), 1);
+  assert.deepEqual(await enabled(), { a1: true, a2: true, a3: true });
+});
+
+test("a usage lookup failure never authorizes an automatic continue", async () => {
+  const { api, sent, resumer } = await setup({ a1: { provider: "omp" } }, {
+    duringListUsage: async () => { throw new Error("usage service offline"); },
+  });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  advance(3 * 60 * MINUTE);
+  await resumer.tick();
+  assert.deepEqual(sent, []);
+  assert.equal((await store.list())[0]?.state, "pending");
+});
+
+test("API auth never schedules even an explicit provider limit code", async () => {
+  const { api, resumer } = await setup({ a1: { provider: "omp" } }, {
+    readSubscription: async () => ({ auth: "api", status: "unknown" }),
+  });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", { kind: "failed", error: { code: "usage_limit_reached", message: CHATGPT_LIMIT } }), api);
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await recorded(), [], "nothing was reserved");
+});
+
+test("a reservation whose agent moves to API billing is recorded once, at a stop or at its time", async () => {
+  let auth: SubscriptionCheck["auth"] = "subscription";
+  const { api, resumer, sent } = await setup({ a1: { provider: "omp", title: "Fix login" }, a2: { provider: "omp" } }, {
+    readSubscription: async () => auth === "api" ? { auth, status: "unknown" } : { auth, status: "ready", identity: "account-model" },
+  });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.onTurnEnded(turnEnded("a2", "omp", failed(CHATGPT_LIMIT)), api);
+  auth = "api";
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  advance(3 * 60 * MINUTE);
+  await resumer.tick();
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await recorded(), ["a1 canceled/api_route", "a2 canceled/api_route"]);
+  assert.equal((await history.list())[1]?.title, "Fix login", "a stop that loaded the agent keeps its title");
+});
+
+test("a due-time attempt that finds API billing leaves a reservation moved meanwhile for its new time", async () => {
+  let auth: SubscriptionCheck["auth"] = "subscription";
+  let move = false;
+  const { api, resumer, sent } = await setup({ a1: { provider: "omp" } }, {
+    readSubscription: async () => {
+      if (move) {
+        move = false;
+        // The user moves it while the tick looks the account up.
+        await resumer.reschedule("a1", await pinOf(store, "a1"), "2026-10-06T07:00:00.000Z");
+      }
+      return auth === "api" ? { auth, status: "unknown" } : { auth, status: "ready", identity: "account-model" };
+    },
+  });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  const { id } = await pinOf(store, "a1");
+  auth = "api";
+  move = true;
+  advance(3 * 60 * MINUTE);
+  await resumer.tick();
+  const [job] = await store.list();
+  assert.deepEqual([job?.id, job?.state, job?.dueAt], [id, "pending", "2026-10-06T07:00:00.000Z"]);
+  assert.deepEqual(await recorded(), []);
+  advance(60 * MINUTE);
+  await resumer.tick();
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await recorded(), ["a1 canceled/api_route"]);
+});
+
+test("a stop whose windows are not used up retries after 15, 30 and 60 minutes, then gives up", async () => {
+  const { api, resumer, sent } = await setup({ a1: { provider: "omp" } }, {
+    readSubscription: async () => ({ auth: "subscription", status: "ready", identity: "account-model" }),
+  });
+  const stop = () => resumer.onTurnEnded(turnEnded("a1", "omp", failed("Your workspace is out of credits. Ask your workspace owner to refill in order to continue.")), api);
+  await stop();
+  for (const minutes of [15, 30, 60]) {
+    const [job] = await store.list();
+    assert.equal(job?.dueAt, new Date(clock.getTime() + minutes * MINUTE).toISOString());
+    assert.equal(job?.waiting, undefined, "a retry is a planned continue, not a status check");
+    advance(minutes * MINUTE);
+    await resumer.tick();
+    await stop();
+  }
+  assert.equal(sent.length, 3);
+  assert.deepEqual(await store.list(), [], "a fourth stop with free windows gives up");
+  assert.deepEqual(await recorded(), ["a1 continued", "a1 continued", "a1 continued", "a1 gave_up/retries"]);
+});
+
+test("the 24th automatic continue that hits a limit again gives up and is recorded", async () => {
+  const { api, resumer } = await setup({ a1: { provider: "omp" } });
+  await store.update("a1", () => ({
+    agentId: "a1", provider: "omp", resetAt: null, dueAt: "2026-10-06T02:50:00.000Z",
+    baseline: "2026-10-06T02:00:00.000Z", attempts: 23, state: "sent", enabled: true, retries: 0,
+  }));
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await recorded(), ["a1 gave_up/attempts"]);
+});
+
+test("a used-up window after a retry waits for its reset and starts the retries over", async () => {
+  let check: SubscriptionCheck = { auth: "subscription", status: "ready", identity: "account-model" };
+  const { api, resumer, sent } = await setup({ a1: { provider: "omp" } }, { readSubscription: async () => check });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed("Rate limit exceeded")), api);
+  advance(15 * MINUTE);
+  await resumer.tick();
+  check = { ...check, status: "limited", windows: [{ id: "primary_window", usedPct: 100, resetAt: "2026-10-06T06:00:00.000Z" }] };
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed("Rate limit exceeded")), api);
+  const [job] = await store.list();
+  assert.equal(job?.dueAt, "2026-10-06T06:02:00.000Z");
+  assert.equal(job?.retries, 0);
+  assert.equal(sent.length, 1);
+});
+
+test("a notice schedules its reset despite unknown auth, but cannot authorize delivery", async () => {
+  const { api, resumer, sent } = await setup({ a1: { provider: "omp" } }, { readSubscription: async () => unknownCheck() });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  assert.equal((await store.list())[0]?.resetAt, "2026-10-06T05:00:00.000Z", "shown, not trusted");
+  assert.equal((await store.list())[0]?.dueAt, "2026-10-06T05:02:00.000Z");
+  assert.equal((await store.list())[0]?.waiting, undefined);
+  advance(4 * 60 * MINUTE);
+  await resumer.tick();
+  assert.deepEqual(sent, []);
+  assert.equal((await store.list())[0]?.attempts, 0, "status checks are not model retries");
+});
+
+test("a notice's reset stays evidence while auth is unknown, and continues once auth is verified ready", async () => {
+  let check: SubscriptionCheck = unknownCheck();
+  const { api, resumer, sent } = await setup({ a1: { provider: "omp" } }, { readSubscription: async () => check });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  advance(3 * 60 * MINUTE);
+  check = { auth: "subscription", status: "ready", identity: "account-model" };
+  await resumer.tick();
+  assert.deepEqual(sent, [{ agentId: "a1", text: CONTINUE_PROMPT }]);
+});
+
+test("a reservation saved by v1.2.0 continues after upgrading once its account is verified ready", async () => {
+  const legacy = { agentId: "a1", provider: "omp", resetAt: "2026-10-06T02:50:00.000Z", dueAt: "2026-10-06T02:52:00.000Z", baseline: "2026-10-06T02:00:00.000Z", attempts: 0, state: "pending", enabled: true };
+  await writeFile(join(dir, "jobs.json"), JSON.stringify({ version: 1, jobs: [legacy] }));
+  const { resumer, sent } = await setup({ a1: { provider: "omp" } }, {
+    readSubscription: async () => ({ auth: "subscription", status: "ready", identity: "account-model" }),
+  });
+  await resumer.tick();
+  assert.deepEqual(sent, [{ agentId: "a1", text: CONTINUE_PROMPT }]);
+});
+
+test("a credits notice waits for the used-up window to reset, not for credits", async () => {
+  let check: SubscriptionCheck = { auth: "subscription", status: "limited", identity: "workspace-model", windows: [{ id: "primary_window", usedPct: 100, resetAt: "2026-10-06T04:00:00Z" }] };
+  const { api, resumer, sent } = await setup({ a1: { provider: "omp" } }, { readSubscription: async () => check });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed("Your workspace is out of credits. Ask your workspace owner to refill in order to continue.")), api);
+  const [job] = await store.list();
+  assert.equal(job?.dueAt, "2026-10-06T04:02:00.000Z");
+  assert.equal(job?.waiting, undefined);
+  clock = new Date("2026-10-06T04:02:00Z");
+  check = { ...check, status: "ready", windows: [{ id: "primary_window", usedPct: 0, resetAt: "2026-10-06T09:00:00Z" }] };
+  await resumer.tick();
+  assert.deepEqual(sent, [{ agentId: "a1", text: CONTINUE_PROMPT }]);
+});
+
+test("a job saved while waiting for credits loads as waiting for usage", async () => {
+  const saved = { agentId: "a1", provider: "omp", resetAt: null, dueAt: "2026-10-06T03:15:00.000Z", baseline: null, attempts: 0, state: "pending", enabled: true, reason: "credits", waiting: "credits", renewable: false };
+  await writeFile(join(dir, "jobs.json"), JSON.stringify({ version: 1, jobs: [saved] }));
+  const [job] = await store.list();
+  assert.equal(job?.waiting, "usage");
+  assert.equal(job?.retries, 0);
+});
+
+test("changing workspace or model identity cancels a pending reservation", async () => {
+  let identity = "original-workspace-model";
+  const { api, resumer, sent } = await setup({ a1: { provider: "omp" } }, {
+    readSubscription: async () => ({ auth: "subscription", status: "ready", identity }),
+  });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  identity = "same-email-different-workspace-model";
+  advance(3 * 60 * MINUTE);
+  await resumer.tick();
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await recorded(), ["a1 canceled/account_changed"]);
+});
+
+test("each safety check that stops a due continue is recorded with its own reason", async () => {
+  for (const [reason, change] of [
+    ["agent_missing", null],
+    ["archived", { archivedAt: "2026-10-06T04:00:00.000Z" }],
+    ["provider_changed", { provider: "omp-reserve" }],
+    ["model_changed", { model: "gpt-b" }],
+  ] as Array<[string, Partial<PaseoAgent> | null]>) {
+    clock = START;
+    const { api, resumer, sent, agents } = await setup({ a1: { provider: "omp", model: "gpt-a" } });
+    await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+    if (change) agents.set("a1", { provider: "omp", model: "gpt-a", ...change });
+    else agents.delete("a1");
+    advance(3 * 60 * MINUTE);
+    await resumer.tick();
+    assert.deepEqual(sent, [], reason);
+    assert.equal((await recorded()).at(-1), `a1 canceled/${reason}`);
+  }
+  assert.equal((await recorded()).length, 4);
+});
+
+test("a continue that cannot be sent is recorded as failed and leaves no job, from the tick or Resume now", async () => {
+  const { api, resumer } = await setup({ a1: { provider: "omp" }, a2: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.onTurnEnded(turnEnded("a2", "omp", failed(CHATGPT_LIMIT)), api);
+  overrideSend(api, async () => { throw new Error("socket closed"); });
+
+  assert.deepEqual(await resumer.resumeNow(api, "a2", await pinOf(store, "a2", "2026-10-06T05:02:00.000Z")), { result: "send_failed" });
+  advance(3 * 60 * MINUTE);
+  await resumer.tick();
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await recorded(), ["a2 send_failed (manual)", "a1 send_failed"]);
+});
+
+test("a restart drops a continue left mid-send and records it once", async () => {
+  await store.update("a1", () => ({
+    agentId: "a1", provider: "omp", resetAt: null, dueAt: "2026-10-06T02:50:00.000Z",
+    baseline: null, attempts: 0, state: "sending", enabled: true, retries: 0,
+  }));
+  const resumer = createResumer({ store, history, now: () => clock });
+  await resumer.recover();
+  await resumer.recover();
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await recorded(), ["a1 interrupted"]);
+});
+
+test("history keeps the title recorded at the time once the agent is gone, and prefers the live one", async () => {
+  const { api, resumer, agents } = await setup({
+    a1: { provider: "omp", title: "Fix login", workspaceId: "w1" },
+    a2: { provider: "omp", title: "Old name", workspaceId: "w2" },
+  });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.onTurnEnded(turnEnded("a2", "omp", failed(CHATGPT_LIMIT)), api);
+  advance(3 * 60 * MINUTE);
+  await resumer.tick();
+  agents.delete("a1");
+  agents.set("a2", { provider: "omp", title: "  New name ", workspaceId: "w2" });
+  const rows = await resumer.listHistory(api);
+  assert.deepEqual(rows.map(({ agentId, title, workspaceId }) => ({ agentId, title, workspaceId })), [
+    { agentId: "a2", title: "New name", workspaceId: "w2" },
+    { agentId: "a1", title: "Fix login", workspaceId: null },
+  ]);
+});
+
+test("history marks an archived agent so its conversation is not offered to open", async () => {
+  const { api, resumer, agents } = await setup({
+    a1: { provider: "omp", title: "Fix login", workspaceId: "w1" },
+    a2: { provider: "omp", title: "Plan release", workspaceId: "w2" },
+  });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.onTurnEnded(turnEnded("a2", "omp", failed(CHATGPT_LIMIT)), api);
+  agents.set("a1", { provider: "omp", title: "Fix login", workspaceId: "w1", archivedAt: "2026-10-06T03:30:00.000Z" });
+  await resumer.forget("a1");
+  agents.set("a2", { provider: "omp", title: "Plan release", workspaceId: "w2", lastUserMessageAt: "2026-10-06T03:30:00.000Z" });
+  await resumer.onTurnStarted({ id: "a2", provider: "omp" }, api);
+  const rows = await resumer.listHistory(api);
+  assert.deepEqual(rows.map(({ agentId, workspaceId, archived }) => ({ agentId, workspaceId, archived })), [
+    { agentId: "a2", workspaceId: "w2", archived: false },
+    { agentId: "a1", workspaceId: "w1", archived: true },
+  ]);
+});
+
+test("list and history name a provider by its current label in Paseo, keeping its ID", async () => {
+  const { api, resumer, agents } = await setup(
+    { a1: { provider: "omp-reserve", title: "Fix login", workspaceId: "w1" } },
+    { providerSnapshot: () => [{ provider: "omp-reserve", label: "ChatGPT Reserve" }] },
+  );
+  await resumer.onTurnEnded(turnEnded("a1", "omp-reserve", failed(CHATGPT_LIMIT)), api);
+  const [shown] = await resumer.listScheduled(api);
+  assert.equal(shown?.provider, "omp-reserve");
+  assert.equal(shown?.providerLabel, "ChatGPT Reserve");
+  assert.equal("providerLabel" in (await store.list())[0]!, false, "the label is not stored");
+
+  agents.set("a1", { provider: "omp-reserve", title: "Fix login", workspaceId: "w1", lastUserMessageAt: "2026-10-06T03:30:00.000Z" });
+  await resumer.onTurnStarted({ id: "a1", provider: "omp-reserve" }, api);
+  const [row] = await resumer.listHistory(api);
+  assert.equal(row?.provider, "omp-reserve");
+  assert.equal(row?.providerLabel, "ChatGPT Reserve");
+  assert.equal("providerLabel" in (await history.list())[0]!, false, "the label is not stored");
+});
+
+test("a renamed provider shows its new label on the next refresh", async () => {
+  let label = "ChatGPT Reserve";
+  const { api, resumer } = await setup(
+    { a1: { provider: "omp-reserve" } },
+    { providerSnapshot: () => [{ provider: "omp-reserve", label }] },
+  );
+  await resumer.onTurnEnded(turnEnded("a1", "omp-reserve", failed(CHATGPT_LIMIT)), api);
+  assert.equal((await resumer.listScheduled(api))[0]?.providerLabel, "ChatGPT Reserve");
+  label = "ChatGPT Work";
+  assert.equal((await resumer.listScheduled(api))[0]?.providerLabel, "ChatGPT Work");
+});
+
+test("a provider Paseo no longer lists, or an unreadable snapshot, leaves rows without a label", async () => {
+  const listed = await setup(
+    { a1: { provider: "omp-reserve" } },
+    { providerSnapshot: () => [] },
+  );
+  await listed.resumer.onTurnEnded(turnEnded("a1", "omp-reserve", failed(CHATGPT_LIMIT)), listed.api);
+  const [shown] = await listed.resumer.listScheduled(listed.api);
+  assert.equal(shown?.provider, "omp-reserve");
+  assert.equal("providerLabel" in shown!, false);
+
+  const broken = await setup(
+    { a2: { provider: "omp-reserve" } },
+    { providerSnapshot: () => { throw new Error("daemon busy"); } },
+  );
+  await broken.resumer.onTurnEnded(turnEnded("a2", "omp-reserve", failed(CHATGPT_LIMIT)), broken.api);
+  const brokenShown = (await broken.resumer.listScheduled(broken.api)).find((job) => job.agentId === "a2");
+  assert.ok(brokenShown);
+  assert.equal(brokenShown?.provider, "omp-reserve");
+  assert.equal("providerLabel" in brokenShown!, false);
+
+  broken.agents.set("a2", { provider: "omp-reserve", lastUserMessageAt: "2026-10-06T03:30:00.000Z" });
+  await broken.resumer.onTurnStarted({ id: "a2", provider: "omp-reserve" }, broken.api);
+  const row = (await broken.resumer.listHistory(broken.api)).find((entry) => entry.agentId === "a2");
+  assert.ok(row);
+  assert.equal(row?.provider, "omp-reserve");
+  assert.equal("providerLabel" in row!, false);
+});
+
+test("a missing or blank provider label is left off the row", async () => {
+  for (const label of [undefined, "  "]) {
+    clock = START;
+    const { api, resumer } = await setup(
+      { a1: { provider: "omp-reserve" } },
+      { providerSnapshot: () => [{ provider: "omp-reserve", label }] },
+    );
+    await resumer.onTurnEnded(turnEnded("a1", "omp-reserve", failed(CHATGPT_LIMIT)), api);
+    const [shown] = await resumer.listScheduled(api);
+    assert.equal(shown?.provider, "omp-reserve", String(label));
+    assert.equal("providerLabel" in shown!, false, String(label));
+    await store.update("a1", () => null);
+  }
+});
+
+test("a result whose agent is gone still names its provider by its current label", async () => {
+  const { api, resumer, agents } = await setup(
+    { a1: { provider: "omp-reserve", title: "Fix login", workspaceId: "w1" } },
+    { providerSnapshot: () => [{ provider: "omp-reserve", label: "ChatGPT Reserve" }] },
+  );
+  await resumer.onTurnEnded(turnEnded("a1", "omp-reserve", failed(CHATGPT_LIMIT)), api);
+  advance(3 * 60 * MINUTE);
+  await resumer.tick();
+  agents.delete("a1");
+  const row = (await resumer.listHistory(api)).find((entry) => entry.agentId === "a1");
+  assert.ok(row);
+  assert.equal(row?.providerLabel, "ChatGPT Reserve");
+  assert.equal(row?.provider, "omp-reserve");
+  assert.equal(row?.title, "Fix login");
+  assert.equal(row?.workspaceId, null);
+});
+
+test("a history that cannot be written never stops a continue", async () => {
+  const map = new Map(Object.entries({ a1: { provider: "omp" } as Partial<PaseoAgent> }));
+  const fake = fakePaseo(map);
+  const resumer = createResumer({
+    store, now: () => clock, readSubscription: fake.readSubscription,
+    history: { list: async () => [], append: async () => { throw new Error("disk full"); } },
+  });
+  await resumer.attach(fake.api);
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), fake.api);
+  advance(3 * 60 * MINUTE);
+  await resumer.tick();
+  assert.equal(fake.sent.length, 1);
+  assert.equal((await store.list())[0]?.state, "sent");
+});
+
+test("a continue already sent is cleared without a report when the next stop runs on API billing", async () => {
+  let auth: SubscriptionCheck["auth"] = "subscription";
+  const { api, resumer, sent } = await setup({ a1: { provider: "omp" } }, {
+    readSubscription: async () => auth === "api" ? { auth, status: "unknown" } : { auth, status: "ready", identity: "account-model" },
+  });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  advance(3 * 60 * MINUTE);
+  await resumer.tick();
+  assert.equal(sent.length, 1);
+  auth = "api";
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await recorded(), ["a1 continued"]);
+});
+
+test("a reservation switched back on while its skip is being decided is kept and sent", async () => {
+  let duringSettings: (() => Promise<void>) | undefined;
+  const { api, resumer, sent } = await setup({ a1: { provider: "omp" } }, {
+    readSettings: async () => {
+      const run = duringSettings;
+      duringSettings = undefined;
+      await run?.();
+      return DEFAULT_PROVIDER_SETTINGS;
+    },
+  });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  const dueAt = (await store.list())[0]!.dueAt;
+  await resumer.setEnabled("a1", await pinOf(store, "a1", dueAt), false);
+  advance(3 * 60 * MINUTE);
+  duringSettings = async () => { await resumer.setEnabled("a1", await pinOf(store, "a1", dueAt), true); };
+  await resumer.tick();
+  assert.deepEqual(await recorded(), [], "nothing was skipped");
+  assert.equal((await store.list())[0]?.enabled, true);
+  await resumer.tick();
+  assert.equal(sent.length, 1);
+  assert.deepEqual(await recorded(), ["a1 continued"]);
+});
+
+test("history keeps result codes, not the log's wording", async () => {
+  const { api, resumer, agents } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  agents.set("a1", { provider: "omp", status: "initializing" });
+  advance(3 * 60 * MINUTE);
+  await resumer.tick();
+  const saved = JSON.parse(await readFile(join(dir, "history.json"), "utf8")) as { entries: Array<Record<string, unknown>> };
+  assert.deepEqual(Object.keys(saved.entries[0]!).sort(), ["agentId", "at", "id", "outcome", "provider", "reason", "scheduledAt", "title"]);
+  assert.equal(saved.entries[0]!.reason, "agent_busy");
+});
+
+// Resume now: the notice's reset is 05:00, so these reservations are due at 05:02.
+const RESET_DUE = "2026-10-06T05:02:00.000Z";
+const ready: SubscriptionCheck = { auth: "subscription", status: "ready", identity: "account-model" };
+
+test("Resume now sends before the notice's reset once the account's usage is ready", async () => {
+  for (const [provider, stop, timeline, dueAt] of [
+    ["omp", failed(CHATGPT_LIMIT), undefined, RESET_DUE],
+    ["omp", { kind: "completed" }, closingNotice(ANTHROPIC_LIMIT), "2026-10-06T06:02:00.000Z"],
+  ] as Array<[string, PluginTurnOutcome, AgentTimelineItem[] | undefined, string]>) {
+    clock = START;
+    const { api, sent, resumer } = await setup({ a1: { provider, title: "Fix login" } }, { readSubscription: async () => ready });
+    await resumer.onTurnEnded(turnEnded("a1", provider, stop, timeline), api);
+    assert.equal((await store.list())[0]?.dueAt, dueAt, provider);
+
+    assert.deepEqual(await resumer.resumeNow(api, "a1", await pinOf(store, "a1", dueAt)), { result: "sent" }, provider);
+    assert.deepEqual(sent, [{ agentId: "a1", text: CONTINUE_PROMPT }], provider);
+    assert.equal((await store.list())[0]?.state, "sent", provider);
+    assert.equal((await recorded()).at(-1), "a1 continued (manual)", provider);
+    assert.equal((await history.list())[0]?.title, "Fix login", provider);
+    clock = new Date(dueAt);
+    await resumer.tick();
+    assert.equal(sent.length, 1, `${provider}: the tick does not send it again`);
+    await store.update("a1", () => null);
+  }
+});
+
+test("Resume now is held while usage is used up, and leaves the reservation as it was", async () => {
+  for (const [name, resetsAt, until] of [
+    ["known reset", "2026-10-06T07:30:00.000Z", "2026-10-06T07:30:00.000Z"],
+    ["unknown reset", null, null],
+  ] as Array<[string, string | null, string | null]>) {
+    clock = START;
+    const usage: FakeOptions["usage"] = [{
+      providerId: "openai-codex", displayName: `ChatGPT (${MAIN_EMAIL})`,
+      windows: [{ id: "five_hour", label: "5-hour", usedPct: 100, resetsAt }],
+    }];
+    const { api, sent, resumer } = await setup({ a1: { provider: "omp" } }, { usage });
+    await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+    await resumer.setEnabled("a1", await pinOf(store, "a1", RESET_DUE), false);
+    const before = (await store.list())[0];
+
+    assert.deepEqual(await resumer.resumeNow(api, "a1", await pinOf(store, "a1", RESET_DUE)), { result: "used_up", until }, name);
+    assert.deepEqual(sent, [], name);
+    assert.deepEqual((await store.list())[0], before, `${name}: time, switch and reset unchanged`);
+    assert.deepEqual(await recorded(), [], `${name}: a hold is not a result`);
+    await store.update("a1", () => null);
+  }
+});
+
+test("Resume now is held without changes when the account or its usage cannot be verified", async () => {
+  let check: SubscriptionCheck = ready;
+  const { api, sent, resumer } = await setup({ a1: { provider: "omp" } }, { readSubscription: async () => check });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  const before = (await store.list())[0];
+
+  check = unknownCheck();
+  assert.deepEqual(await resumer.resumeNow(api, "a1", await pinOf(store, "a1", RESET_DUE)), { result: "unverified", waiting: "auth" });
+  check = { auth: "subscription", status: "unknown", identity: "account-model" };
+  assert.deepEqual(await resumer.resumeNow(api, "a1", await pinOf(store, "a1", RESET_DUE)), { result: "unverified", waiting: "usage" });
+  assert.deepEqual(sent, []);
+  assert.deepEqual((await store.list())[0], before);
+  assert.deepEqual(await recorded(), []);
+});
+
+test("Resume now sends a reservation that is turned off or waiting for verification", async () => {
+  const { api, sent, resumer } = await setup({ a1: { provider: "omp" }, a2: { provider: "omp" } }, { readSubscription: async () => ready });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.setEnabled("a1", await pinOf(store, "a1", RESET_DUE), false);
+  await store.update("a2", () => ({
+    agentId: "a2", provider: "omp", resetAt: null, dueAt: "2026-10-06T03:15:00.000Z",
+    baseline: "2026-10-06T02:00:00.000Z", attempts: 0, state: "pending", enabled: true, retries: 0, waiting: "usage",
+  }));
+
+  assert.deepEqual(await resumer.resumeNow(api, "a1", await pinOf(store, "a1", RESET_DUE)), { result: "sent" });
+  assert.deepEqual(await resumer.resumeNow(api, "a2", await pinOf(store, "a2", "2026-10-06T03:15:00.000Z")), { result: "sent" });
+  assert.deepEqual(sent.map((message) => message.agentId), ["a1", "a2"]);
+  assert.deepEqual(await recorded(), ["a1 continued (manual)", "a2 continued (manual)"]);
+});
+
+test("Resume now cancels on the same safety checks as an automatic continue", async () => {
+  for (const [reason, change] of [
+    ["new_message", { lastUserMessageAt: "2026-10-06T04:00:00.000Z" }],
+    ["agent_busy", { status: "initializing" }],
+    ["permission", { pendingPermissions: [{}] }],
+    ["model_changed", { model: "gpt-b" }],
+  ] as Array<[string, Partial<PaseoAgent>]>) {
+    clock = START;
+    const { api, sent, resumer, agents } = await setup({ a1: { provider: "omp", model: "gpt-a" } });
+    await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+    agents.set("a1", { provider: "omp", model: "gpt-a", ...change } as Partial<PaseoAgent>);
+
+    assert.deepEqual(await resumer.resumeNow(api, "a1", await pinOf(store, "a1", RESET_DUE)), { result: "canceled", reason }, reason);
+    assert.deepEqual(sent, [], reason);
+    assert.deepEqual(await store.list(), [], reason);
+    assert.equal((await recorded()).at(-1), `a1 canceled/${reason} (manual)`);
+  }
+  assert.equal((await recorded()).length, 4);
+});
+
+test("Resume now waits for a turn the user did not start and leaves the reservation", async () => {
+  const { api, sent, resumer, agents } = await setup({ a1: { provider: "omp" } });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  const before = await store.list();
+  agents.set("a1", { provider: "omp", status: "running" });
+  assert.deepEqual(await resumer.resumeNow(api, "a1", await pinOf(store, "a1", RESET_DUE)), { result: "busy" });
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await store.list(), before);
+  assert.deepEqual(await recorded(), []);
+});
+
+test("Resume now cancels on API billing or a changed account", async () => {
+  let check: SubscriptionCheck = ready;
+  const { api, sent, resumer } = await setup({ a1: { provider: "omp" }, a2: { provider: "omp" } }, { readSubscription: async () => check });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.onTurnEnded(turnEnded("a2", "omp", failed(CHATGPT_LIMIT)), api);
+
+  check = { auth: "api", status: "unknown" };
+  assert.deepEqual(await resumer.resumeNow(api, "a1", await pinOf(store, "a1", RESET_DUE)), { result: "canceled", reason: "api_route" });
+  check = { ...ready, identity: "another-account-model" };
+  assert.deepEqual(await resumer.resumeNow(api, "a2", await pinOf(store, "a2", RESET_DUE)), { result: "canceled", reason: "account_changed" });
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await recorded(), ["a1 canceled/api_route (manual)", "a2 canceled/account_changed (manual)"]);
+});
+
+test("Resume now cancels a reservation whose provider is off or no longer runs a supported CLI", async () => {
+  let selection = DEFAULT_PROVIDER_SETTINGS;
+  const { api, sent, resumer } = await setup(
+    { m1: { provider: "omp" }, r1: { provider: "omp-reserve" } },
+    { readSettings: async () => selection },
+  );
+  await resumer.onTurnEnded(turnEnded("m1", "omp", failed(ANTHROPIC_LIMIT)), api);
+  await resumer.onTurnEnded(turnEnded("r1", "omp-reserve", failed(CHATGPT_LIMIT)), api);
+  const m1 = (await store.list()).find((job) => job.agentId === "m1")!;
+  selection = MAIN_OFF;
+  const config = api.config.get;
+  api.config.get = async () => {
+    const current = await config();
+    return { ...current, config: { ...current.config, providers: { ...current.config.providers, "omp-reserve": { extends: "other" } } } } as Awaited<ReturnType<typeof config>>;
+  };
+
+  assert.deepEqual(await resumer.resumeNow(api, "m1", await pinOf(store, "m1", m1.dueAt)), { result: "canceled", reason: "provider_off" });
+  assert.deepEqual(await resumer.resumeNow(api, "r1", await pinOf(store, "r1", RESET_DUE)), { result: "canceled", reason: "unsupported_cli" });
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await recorded(), ["m1 canceled/provider_off (manual)", "r1 canceled/unsupported_cli (manual)"]);
+});
+
+test("Resume now reports a reservation that moved, is gone, or is being sent", async () => {
+  const { api, sent, resumer } = await setup({ a1: { provider: "omp" } });
+  assert.deepEqual(await resumer.resumeNow(api, "a1", await pinOf(store, "a1", RESET_DUE)), { result: "changed" }, "nothing reserved");
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  assert.deepEqual(await resumer.resumeNow(api, "a1", await pinOf(store, "a1", "2026-10-06T05:12:00.000Z")), { result: "changed" }, "another time");
+  await store.update("a1", (current) => current && { ...current, state: "sending" });
+  assert.deepEqual(await resumer.resumeNow(api, "a1", await pinOf(store, "a1", RESET_DUE)), { result: "sending" });
+  await store.update("a1", (current) => current && { ...current, state: "sent" });
+  assert.deepEqual(await resumer.resumeNow(api, "a1", await pinOf(store, "a1", RESET_DUE)), { result: "changed" }, "already sent");
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await recorded(), []);
+});
+
+test("Resume now does nothing while settings cannot be read", async () => {
+  let selection: ProviderSettings | null = DEFAULT_PROVIDER_SETTINGS;
+  const { api, sent, resumer } = await setup({ a1: { provider: "omp" } }, { readSettings: async () => selection });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  const before = await store.list();
+  selection = null;
+  assert.deepEqual(await resumer.resumeNow(api, "a1", await pinOf(store, "a1", RESET_DUE)), { result: "unavailable" });
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await store.list(), before);
+  assert.deepEqual(await recorded(), []);
+});
+
+test("a tick and Resume now on the same reservation send one continue", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let reads = 0;
+  let bothReading!: () => void;
+  const reading = new Promise<void>((resolve) => { bothReading = resolve; });
+  let holdReads = false;
+  const { api, sent, resumer } = await setup({ a1: { provider: "omp" } }, {
+    readSubscription: async () => {
+      if (holdReads && ++reads === 2) bothReading();
+      if (holdReads) await gate;
+      return ready;
+    },
+  });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  clock = new Date(RESET_DUE);
+  holdReads = true;
+
+  const tick = resumer.tick();
+  const manual = resumer.resumeNow(api, "a1", await pinOf(store, "a1", RESET_DUE));
+  await reading;
+  release();
+  const [, result] = await Promise.all([tick, manual]);
+
+  assert.equal(sent.length, 1);
+  assert.ok(result.result === "sent" || result.result === "sending", result.result);
+  assert.equal((await recorded()).length, 1);
+});
+
+test("Resume now that loses to a tick reports the continue as sending, or changed once it was sent", async () => {
+  for (const [name, expected] of [["mid-send", "sending"], ["already sent", "changed"]] as const) {
+    clock = START;
+    // The tick reads usage at once; Resume now, called with its own API handle, waits for the tick.
+    let releaseManual!: () => void;
+    const manualRead = new Promise<void>((resolve) => { releaseManual = resolve; });
+    let manualApi: ResumerApi | null = null;
+    const { api, sent, resumer } = await setup({ a1: { provider: "omp" } }, {
+      readSubscription: async (caller) => {
+        if (caller === manualApi) await manualRead;
+        return ready;
+      },
+    });
+    await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+    let releaseSend!: () => void;
+    const sendGate = new Promise<void>((resolve) => { releaseSend = resolve; });
+    overrideSend(api, async (text, original) => {
+      if (name === "mid-send") await sendGate;
+      return original(text);
+    });
+    clock = new Date(RESET_DUE);
+
+    const before = (await recorded()).length;
+    manualApi = { ...api };
+    const manual = resumer.resumeNow(manualApi, "a1", await pinOf(store, "a1", RESET_DUE));
+    const tick = resumer.tick();
+    if (name === "already sent") await tick;
+    else while ((await store.list())[0]?.state !== "sending") await new Promise((resolve) => setImmediate(resolve));
+    releaseManual();
+    assert.deepEqual(await manual, { result: expected }, name);
+    releaseSend();
+    await tick;
+
+    assert.equal(sent.length, 1, name);
+    assert.deepEqual((await recorded()).slice(before), ["a1 continued"], `${name}: the tick's send, recorded once`);
+    await store.update("a1", () => null);
+  }
+});
+
+test("a limit hit again after Resume now is reserved like one after an automatic continue", async () => {
+  const { api, resumer } = await setup({ a1: { provider: "omp" } }, { readSubscription: async () => ready });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.resumeNow(api, "a1", await pinOf(store, "a1", RESET_DUE));
+  advance(MINUTE);
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  const [job] = await store.list();
+  assert.equal(job?.state, "pending");
+  assert.equal(job?.attempts, 1);
+  assert.equal(job?.enabled, true);
+});
+
+test("a custom continue prompt is sent by the tick and by Resume now", async () => {
+  const custom = "Pick up where you left off.";
+  for (const manual of [false, true]) {
+    clock = START;
+    const { api, sent, resumer } = await setup({ a1: { provider: "omp" } }, {
+      readSubscription: async () => ready,
+      readResumeSettings: async () => ({ ...DEFAULT_RESUME_SETTINGS, continuePrompt: custom }),
+    });
+    await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+    if (manual) {
+      assert.deepEqual(await resumer.resumeNow(api, "a1", await pinOf(store, "a1", RESET_DUE)), { result: "sent" });
+    } else {
+      clock = new Date(RESET_DUE);
+      await resumer.tick();
+    }
+    assert.deepEqual(sent, [{ agentId: "a1", text: custom }], manual ? "Resume now" : "tick");
+    await store.update("a1", () => null);
+  }
+});
+
+test("prompt settings that cannot be read send the built-in prompt and hold nothing", async () => {
+  const unreadable = [
+    // index.server.ts answers an invalid file with null.
+    async () => null,
+    async (): Promise<ResumeSettings> => { throw new Error("EACCES"); },
+  ];
+  for (const readResumeSettings of unreadable) {
+    clock = START;
+    const { api, sent, resumer } = await setup({ a1: { provider: "omp" } }, { readSubscription: async () => ready, readResumeSettings });
+    await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+    clock = new Date(RESET_DUE);
+    await resumer.tick();
+    assert.deepEqual(sent, [{ agentId: "a1", text: CONTINUE_PROMPT }]);
+    assert.equal((await store.list())[0]?.state, "sent", "no claim is left behind");
+    await store.update("a1", () => null);
+  }
+});
+
+test("unreadable provider switches still hold resumes while the prompt settings read fine", async () => {
+  let providers: ProviderSettings | null = DEFAULT_PROVIDER_SETTINGS;
+  const { api, sent, resumer } = await setup({ a1: { provider: "omp" } }, {
+    readSubscription: async () => ready,
+    readSettings: async () => providers,
+    readResumeSettings: async () => ({ ...DEFAULT_RESUME_SETTINGS, continuePrompt: "Keep going." }),
+  });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  providers = null;
+  clock = new Date(RESET_DUE);
+  await resumer.tick();
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await resumer.resumeNow(api, "a1", await pinOf(store, "a1", RESET_DUE)), { result: "unavailable" });
+  assert.equal((await store.list())[0]?.state, "pending");
+});
+
+const NOTE = "Run the migration tests before anything else.";
+const withNote = (note: string) => continuePrompt({ custom: null, note });
+
+test("a note follows the continue prompt once, and the sent row drops it", async () => {
+  const { api, sent, resumer } = await setup({ a1: { provider: "omp" } }, { readSubscription: async () => ready });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  assert.deepEqual(await resumer.setNote("a1", await pinOf(store, "a1"), `  ${NOTE}\n`), { changed: true });
+  assert.equal((await resumer.listScheduled(api))[0]?.note, NOTE);
+
+  clock = new Date(RESET_DUE);
+  await resumer.tick();
+  await resumer.tick();
+  assert.deepEqual(sent, [{ agentId: "a1", text: withNote(NOTE) }]);
+  const [row] = await store.list();
+  assert.equal(row?.state, "sent");
+  assert.equal(row?.note, undefined);
+  assert.equal((await readFile(join(dir, "jobs.json"), "utf8")).includes(NOTE), false, "the text is not kept once sent");
+});
+
+test("Resume now sends the note and the custom prompt together", async () => {
+  const { api, sent, resumer } = await setup({ a1: { provider: "omp" } }, {
+    readSubscription: async () => ready,
+    readResumeSettings: async () => ({ ...DEFAULT_RESUME_SETTINGS, continuePrompt: "Keep going." }),
+  });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.setNote("a1", await pinOf(store, "a1"), NOTE);
+  assert.deepEqual(await resumer.resumeNow(api, "a1", await pinOf(store, "a1", RESET_DUE)), { result: "sent" });
+  assert.deepEqual(sent, [{ agentId: "a1", text: continuePrompt({ custom: "Keep going.", note: NOTE }) }]);
+});
+
+test("a postponed or re-planned reservation keeps its note", async () => {
+  const usage: FakeOptions["usage"] = [{
+    providerId: "anthropic", displayName: `Anthropic (${MAIN_EMAIL})`,
+    windows: [{ id: "seven_day", label: "Weekly", usedPct: 100, resetsAt: "2026-10-09T00:00:00.000Z" }],
+  }];
+  const { api, sent, resumer } = await setup({ m1: { provider: "omp" } }, { usage });
+  await resumer.onTurnEnded(turnEnded("m1", "omp", { kind: "completed" }, closingNotice(ANTHROPIC_LIMIT)), api);
+  await resumer.setNote("m1", await pinOf(store, "m1"), NOTE);
+
+  clock = new Date("2026-10-06T06:02:00.000Z");
+  await resumer.tick();
+  const [postponed] = await store.list();
+  assert.equal(postponed?.dueAt, "2026-10-09T00:02:00.000Z");
+  assert.equal(postponed?.note, NOTE, "postponed");
+
+  // Another stop before the continue replaces the plan of the reservation still waiting.
+  await resumer.onTurnEnded(turnEnded("m1", "omp", { kind: "completed" }, closingNotice("You've hit your limit · resets 9pm (Asia/Seoul)")), api);
+  const [replanned] = await store.list();
+  assert.notEqual(replanned?.dueAt, postponed?.dueAt);
+  assert.equal(replanned?.note, NOTE, "re-planned");
+
+  usage[0]!.windows[0]!.usedPct = 0;
+  clock = new Date(replanned!.dueAt);
+  await resumer.tick();
+  assert.deepEqual(sent, [{ agentId: "m1", text: withNote(NOTE) }]);
+});
+
+test("a time the usage check postponed is the plan's, so a new stop replaces it", async () => {
+  const usage: FakeOptions["usage"] = [{
+    providerId: "anthropic", displayName: `Anthropic (${MAIN_EMAIL})`,
+    windows: [{ id: "seven_day", label: "Weekly", usedPct: 100, resetsAt: "2026-10-09T00:00:00.000Z" }],
+  }];
+  const { api, resumer } = await setup({ m1: { provider: "omp" } }, { usage });
+  await resumer.onTurnEnded(turnEnded("m1", "omp", { kind: "completed" }, closingNotice(ANTHROPIC_LIMIT)), api);
+  await resumer.reschedule("m1", await pinOf(store, "m1", "2026-10-06T06:02:00.000Z"), "2026-10-06T06:30:00.000Z");
+  clock = new Date("2026-10-06T06:30:00.000Z");
+  await resumer.tick();
+  assert.equal((await store.list())[0]?.dueAt, "2026-10-09T00:02:00.000Z");
+  await resumer.onTurnEnded(turnEnded("m1", "omp", { kind: "completed" }, closingNotice("You've hit your limit · resets 9pm (Asia/Seoul)")), api);
+  assert.notEqual((await store.list())[0]?.dueAt, "2026-10-09T00:02:00.000Z");
+});
+
+test("a limit hit again after the note was sent makes a reservation without it", async () => {
+  const { api, sent, resumer } = await setup({ a1: { provider: "omp" } }, { readSubscription: async () => ready });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.setNote("a1", await pinOf(store, "a1"), NOTE);
+  clock = new Date(RESET_DUE);
+  await resumer.tick();
+  assert.equal(sent.length, 1);
+
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  const [next] = await store.list();
+  assert.equal(next?.state, "pending");
+  assert.equal(next?.attempts, 1);
+  assert.equal(next?.note, undefined);
+});
+
+test("a note saved while the agent is being checked is the one sent", async () => {
+  let during: (() => Promise<unknown>) | undefined;
+  const { api, sent, resumer } = await setup({ a1: { provider: "omp" } }, {
+    readSubscription: async () => {
+      const run = during;
+      during = undefined;
+      await run?.();
+      return ready;
+    },
+  });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.setNote("a1", await pinOf(store, "a1"), "An older note.");
+  for (const [mode, note] of [["tick", NOTE], ["Resume now", ""]] as const) {
+    clock = new Date(RESET_DUE);
+    during = async () => resumer.setNote("a1", await pinOf(store, "a1"), note);
+    if (mode === "tick") await resumer.tick();
+    else assert.deepEqual(await resumer.resumeNow(api, "a1", await pinOf(store, "a1", RESET_DUE)), { result: "sent" });
+    assert.deepEqual(sent.at(-1), { agentId: "a1", text: note ? withNote(note) : CONTINUE_PROMPT }, mode);
+    // Back to a waiting reservation for the next mode.
+    await store.update("a1", (current) => current && { ...current, state: "pending", note: "An older note." });
+  }
+  assert.equal(sent.length, 2);
+});
+
+test("a note changes only the waiting reservation the screen showed, wherever it moved, and never its time or switch", async () => {
+  const { api, resumer } = await setup({ a1: { provider: "omp" } }, { readSubscription: async () => ready });
+  assert.deepEqual(await resumer.setNote("a1", await pinOf(store, "a1"), NOTE), { changed: false, reason: "changed" }, "no reservation");
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  const shown = await pinOf(store, "a1");
+  await resumer.reschedule("a1", shown, "2026-10-06T05:30:00.000Z");
+  assert.deepEqual(await resumer.setNote("a1", { id: shown.id }, "x"), { changed: true }, "moved: the same reservation");
+  assert.deepEqual(await resumer.setNote("a1", { id: "another" }, NOTE), { changed: false, reason: "changed" }, "replaced");
+  await store.update("a1", (current) => current && { ...current, dueAt: RESET_DUE });
+
+  await resumer.setEnabled("a1", await pinOf(store, "a1", RESET_DUE), false);
+  const before = (await store.list())[0]!;
+  assert.deepEqual(await resumer.setNote("a1", await pinOf(store, "a1"), NOTE), { changed: true });
+  const after = (await store.list())[0]!;
+  assert.deepEqual(after, { ...before, note: NOTE }, "only the note changed; an off reservation stays off");
+
+  for (const blank of ["", "  \n "]) {
+    await resumer.setNote("a1", await pinOf(store, "a1"), NOTE);
+    assert.deepEqual(await resumer.setNote("a1", await pinOf(store, "a1"), blank), { changed: true });
+    assert.equal("note" in (await store.list())[0]!, false, JSON.stringify(blank));
+  }
+
+  await store.update("a1", (current) => current && { ...current, state: "sending" });
+  assert.deepEqual(await resumer.setNote("a1", await pinOf(store, "a1"), NOTE), { changed: false, reason: "sending" });
+  await store.update("a1", (current) => current && { ...current, state: "sent" });
+  assert.deepEqual(await resumer.setNote("a1", await pinOf(store, "a1"), NOTE), { changed: false, reason: "changed" }, "sent");
+});
+
+test("the log says a note changed, never what it says", async () => {
+  const lines: string[] = [];
+  const original = console.log;
+  console.log = (...args: unknown[]) => { lines.push(args.map(String).join(" ")); };
+  try {
+    const { api, resumer } = await setup({ a1: { provider: "omp" } }, { readSubscription: async () => ready });
+    await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+    await resumer.setNote("a1", await pinOf(store, "a1"), NOTE);
+    await resumer.setNote("a1", await pinOf(store, "a1"), "");
+    await resumer.setNote("a1", await pinOf(store, "a1"), NOTE);
+    clock = new Date(RESET_DUE);
+    await resumer.tick();
+  } finally {
+    console.log = original;
+  }
+  assert.ok(lines.some((line) => line.includes("note updated for a1")));
+  assert.ok(lines.some((line) => line.includes("note removed for a1")));
+  assert.ok(lines.some((line) => line.includes("continued a1")));
+  assert.equal(lines.some((line) => line.includes("migration")), false, lines.join("\n"));
+});
+
+test("a job file without notes still loads, and a saved note survives a restart", async () => {
+  const legacy = { agentId: "a1", provider: "omp", resetAt: "2026-10-06T05:00:00.000Z", dueAt: RESET_DUE, baseline: "2026-10-06T02:00:00.000Z", attempts: 0, state: "pending" };
+  await writeFile(join(dir, "jobs.json"), JSON.stringify({ version: 1, jobs: [legacy] }));
+  assert.equal((await store.list())[0]?.note, undefined);
+
+  const first = await setup({ a1: { provider: "omp" } }, { readSubscription: async () => ready });
+  assert.deepEqual(await first.resumer.setNote("a1", await pinOf(store, "a1"), NOTE), { changed: true });
+
+  // A new store and resumer read the same file, as after a daemon restart.
+  store = createJobStore(join(dir, "jobs.json"));
+  const { sent, resumer } = await setup({ a1: { provider: "omp" } }, { readSubscription: async () => ready });
+  await resumer.recover();
+  clock = new Date(RESET_DUE);
+  await resumer.tick();
+  assert.deepEqual(sent, [{ agentId: "a1", text: withNote(NOTE) }]);
+});
+
+test("a damaged note is dropped alone and the reservation is kept", async () => {
+  const job = {
+    agentId: "a1", provider: "omp", resetAt: null, dueAt: RESET_DUE, baseline: null, attempts: 0, state: "pending",
+    note: "x".repeat(5000),
+  };
+  await writeFile(join(dir, "jobs.json"), JSON.stringify({ version: 1, jobs: [job, { ...job, agentId: "a2", note: 7 }] }));
+  const rows = await store.list();
+  assert.deepEqual(rows.map((row) => [row.agentId, row.note]), [["a1", undefined], ["a2", undefined]]);
+});
+
+test("an overload field this version cannot read degrades alone, and a damaged row costs only itself", async () => {
+  const job = { agentId: "a1", provider: "omp", resetAt: null, dueAt: RESET_DUE, baseline: null, attempts: 0, state: "pending" };
+  await writeFile(join(dir, "jobs.json"), JSON.stringify({ version: 1, jobs: [
+    { ...job, kind: "outage", overloadStep: 4 },
+    { ...job, agentId: "a2", kind: "overload", overloadStep: 2 },
+    { ...job, agentId: "a3", attempts: "many" },
+  ] }));
+  const errors: unknown[][] = [];
+  const original = console.error;
+  console.error = (...line: unknown[]) => { errors.push(line); };
+  try {
+    const rows = await store.list();
+    await store.list();
+    assert.deepEqual(rows.map((row) => [row.agentId, row.kind, row.overloadStep]), [["a1", undefined, undefined], ["a2", "overload", 2]]);
+  } finally {
+    console.error = original;
+  }
+  assert.equal(errors.length, 1, "a skipped row is reported once, not on every read");
+});
+
+const CAPACITY = "Selected model is at capacity. Please try a different model.";
+const labs = { ...DEFAULT_RESUME_SETTINGS, overloadRetry: true };
+
+test("Labs is off by default, on read failure, and at startup; API billing and provider off never schedule", async () => {
+  for (const readResumeSettings of [undefined, async () => { throw Error("unreadable"); }]) {
+    const { resumer, api } = await setup({ a: { provider: "omp" } }, { readResumeSettings });
+    await resumer.onTurnEnded(turnEnded("a", "omp", failed(CAPACITY)), api);
+    assert.deepEqual(await store.list(), []);
+  }
+  const enabled = await setup({ a: { provider: "omp", status: "error", lastError: CAPACITY } }, { readResumeSettings: async () => labs });
+  assert.deepEqual(await store.list(), [], "startup never detects overload");
+  await enabled.resumer.scan(enabled.api);
+  assert.deepEqual(await store.list(), []);
+  for (const options of [
+    { readSubscription: async () => ({ auth: "api", status: "unknown" } as const) },
+    { readSettings: async () => ({ ...DEFAULT_PROVIDER_SETTINGS, disabledProviders: ["omp"] }) },
+  ]) {
+    const { resumer, api } = await setup({ a: { provider: "omp" } }, { ...options, readResumeSettings: async () => labs });
+    await resumer.onTurnEnded(turnEnded("a", "omp", failed(CAPACITY)), api);
+    assert.deepEqual(await store.list(), []);
+  }
+});
+
+test("overload reserves three stages, verifies before each send, and records one terminal give-up", async () => {
+  const modes: unknown[] = [];
+  const { resumer, api, sent } = await setup({ a: { provider: "omp" } }, {
+    readResumeSettings: async () => ({ ...labs, continuePrompt: "CUSTOM" }),
+    readSubscription: async (_api, _agent, _at, _launch, mode) => {
+      modes.push(mode); return { auth: "subscription", status: "ready", identity: "account" };
+    },
+  });
+  await resumer.onTurnEnded(turnEnded("a", "omp", failed(CAPACITY)), api);
+  assert.deepEqual(modes, ["identity"]);
+  for (const [index, minutes] of [3, 10, 25].entries()) {
+    const job = (await store.list())[0]!;
+    assert.deepEqual([job.kind, job.overloadStep, job.attempts], ["overload", index + 1, index]);
+    const delay = Date.parse(job.dueAt) - clock.getTime();
+    assert.ok(delay >= minutes * MINUTE * 0.8 && delay <= minutes * MINUTE * 1.2);
+    if (!index) await resumer.setNote("a", { id: job.id }, "Remember the edited file.");
+    clock = new Date(job.dueAt);
+    await resumer.tick();
+    assert.equal(sent.length, index + 1);
+    assert.equal(sent[index]!.text.includes("CUSTOM"), false);
+    assert.equal(sent[index]!.text, continuePrompt({ kind: "overload", custom: "CUSTOM", note: index ? undefined : "Remember the edited file." }));
+    await resumer.onTurnEnded(turnEnded("a", "omp", failed(CAPACITY)), api);
+  }
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(modes, ["identity", undefined, "identity", undefined, "identity", undefined, "identity"]);
+  const entries = await history.list();
+  assert.equal(entries.filter(e => e.outcome === "continued").length, 3);
+  assert.equal(entries.filter(e => e.reason === "overload_retries").length, 1);
+  assert.ok(entries.every(e => e.kind === "overload"));
+});
+
+test("Resume now consumes an overload stage and completion clears it; sent notes are not carried forward", async () => {
+  const { resumer, api, sent } = await setup({ a: { provider: "omp" } }, { readResumeSettings: async () => labs });
+  await resumer.onTurnEnded(turnEnded("a", "omp", failed(CAPACITY)), api);
+  const job = (await store.list())[0]!;
+  await resumer.setNote("a", { id: job.id }, "one-time note");
+  assert.deepEqual(await resumer.resumeNow(api, "a", { id: job.id, dueAt: job.dueAt }), { result: "sent" });
+  assert.ok(sent[0]!.text.includes("one-time note"));
+  await resumer.onTurnEnded(turnEnded("a", "omp", failed(CAPACITY)), api);
+  const next = (await store.list())[0]!;
+  assert.equal(next.overloadStep, 2);
+  assert.equal(next.note, undefined);
+  await resumer.resumeNow(api, "a", { id: next.id, dueAt: next.dueAt });
+  await resumer.onTurnEnded(turnEnded("a", "omp", { kind: "completed" }), api);
+  assert.deepEqual(await store.list(), []);
+});
+
+test("Resume now leaves a held overload unchanged; the tick converts confirmed exhaustion even without reset", async () => {
+  let check: SubscriptionCheck = { auth: "subscription", status: "ready", identity: "account" };
+  const { resumer, api, sent } = await setup({ a: { provider: "omp" } }, {
+    readResumeSettings: async () => labs, readSubscription: async () => check,
+  });
+  for (const resetAt of [null, new Date(START.getTime() + 3600000).toISOString()]) {
+    await store.update("a", () => null);
+    check = { auth: "subscription", status: "ready", identity: "account" };
+    await resumer.onTurnEnded(turnEnded("a", "omp", failed(CAPACITY)), api);
+    const job = (await store.list())[0]!;
+    check = { auth: "subscription", status: "limited", identity: "account", windows: [{ id: "five_hour", usedPct: 100, resetAt }] };
+    assert.equal((await resumer.resumeNow(api, "a", { id: job.id, dueAt: job.dueAt })).result, "used_up");
+    assert.deepEqual((await store.list())[0], job);
+    clock = new Date(job.dueAt);
+    await resumer.tick();
+    const next = (await store.list())[0]!;
+    assert.deepEqual([next.kind, next.overloadStep, next.attempts], [undefined, undefined, 0]);
+    assert.equal(next.waiting, resetAt ? undefined : "usage");
+  }
+  assert.equal(sent.length, 0);
+});
+
+test("unknown verification postpones overload without consuming a stage, and disabling Labs cancels it without restoration", async () => {
+  let settings = labs;
+  let check: SubscriptionCheck = { auth: "subscription", status: "ready" };
+  const { resumer, api, sent } = await setup({ a: { provider: "omp" } }, {
+    readResumeSettings: async () => settings, readSubscription: async () => check,
+  });
+  await resumer.onTurnEnded(turnEnded("a", "omp", failed(CAPACITY)), api);
+  const job = (await store.list())[0]!;
+  check = unknownCheck();
+  assert.equal((await resumer.resumeNow(api, "a", { id: job.id, dueAt: job.dueAt })).result, "unverified");
+  assert.deepEqual((await store.list())[0], job);
+  clock = new Date(job.dueAt);
+  await resumer.tick();
+  assert.deepEqual([(await store.list())[0]!.kind, (await store.list())[0]!.overloadStep], ["overload", 1]);
+  settings = { ...labs, overloadRetry: false };
+  await resumer.reconcileOverload();
+  assert.deepEqual(await store.list(), []);
+  assert.equal((await history.list())[0]!.reason, "overload_off");
+  settings = labs;
+  await resumer.reconcileOverload();
+  await resumer.tick();
+  assert.deepEqual(await store.list(), []);
+  assert.equal(sent.length, 0);
+});
+
+test("Labs is rechecked after usage and never cancels an already claimed send", async () => {
+  let settings = labs;
+  let duringUsage = async () => {};
+  const { resumer, api, sent } = await setup({ a: { provider: "omp" } }, {
+    readResumeSettings: async () => settings,
+    readSubscription: async (_api, _agent, _at, _launch, mode) => {
+      if (mode !== "identity") await duringUsage();
+      return { auth: "subscription", status: "ready" };
+    },
+  });
+  await resumer.onTurnEnded(turnEnded("a", "omp", failed(CAPACITY)), api);
+  duringUsage = async () => { settings = { ...labs, overloadRetry: false }; };
+  assert.deepEqual(await resumer.resumeNow(api, "a", await pinOf(store, "a")), { result: "canceled", reason: "overload_off" });
+  assert.equal(sent.length, 0);
+  settings = labs; duringUsage = async () => {};
+  await resumer.onTurnEnded(turnEnded("a", "omp", failed(CAPACITY)), api);
+  overrideSend(api, async (text, original) => {
+    settings = { ...labs, overloadRetry: false };
+    await resumer.reconcileOverload();
+    assert.equal((await store.list())[0]!.state, "sending");
+    await original(text);
+  });
+  await resumer.resumeNow(api, "a", await pinOf(store, "a"));
+  assert.equal(sent.length, 1);
+});
+
+test("a fast overload failure while send is resolving keeps its next reservation", async () => {
+  const { resumer, api } = await setup({ a: { provider: "omp" } }, { readResumeSettings: async () => labs });
+  await resumer.onTurnEnded(turnEnded("a", "omp", failed(CAPACITY)), api);
+  const first = (await store.list())[0]!;
+  overrideSend(api, async (text, original) => {
+    await original(text);
+    await resumer.onTurnEnded(turnEnded("a", "omp", failed(CAPACITY)), api);
+  });
+  await resumer.resumeNow(api, "a", { id: first.id, dueAt: first.dueAt });
+  const next = (await store.list())[0]!;
+  assert.deepEqual([next.state, next.overloadStep, next.attempts], ["pending", 2, 1]);
+  assert.notEqual(next.id, first.id);
+});
+
+test("limit detection wins and pending limit reservations ignore overloads", async () => {
+  const { resumer, api } = await setup({ a: { provider: "omp" } }, { readResumeSettings: async () => labs });
+  await resumer.onTurnEnded(turnEnded("a", "omp", failed(CAPACITY), [{ type: "error", message: CHATGPT_LIMIT }]), api);
+  const job = (await store.list())[0]!;
+  assert.equal(job.kind, undefined);
+  await resumer.onTurnEnded(turnEnded("a", "omp", failed(CAPACITY)), api);
+  assert.deepEqual((await store.list())[0], job);
+});
+
+test("capacity detection reads an Oh My Pi failure and its closing notice, on the profile that extends omp", async () => {
+  const rows = [
+    { provider: "omp-sub", outcome: { kind: "completed" } as const, timeline: closingNotice("API Error: 529 Overloaded.") },
+    { provider: "omp-sub", outcome: { kind: "failed", error: { code: "overloaded_error", message: "Overloaded" } } as const, timeline: closingNotice("Partial work done.") },
+    { provider: "omp", outcome: failed(CAPACITY), timeline: closingNotice("Partial work done.") },
+  ];
+  for (const row of rows) {
+    await store.update("a", () => null);
+    const { resumer, api } = await setup({ a: { provider: row.provider } }, { readResumeSettings: async () => labs });
+    await resumer.onTurnEnded(turnEnded("a", row.provider, row.outcome, row.timeline), api);
+    assert.equal((await store.list())[0]!.kind, "overload");
+  }
+});
+
+test("a saved overload keeps its stage and due time across restart and competes for one claim", async () => {
+  const { resumer, api, readSubscription, sent } = await setup({ a: { provider: "omp" } }, { readResumeSettings: async () => labs });
+  await resumer.onTurnEnded(turnEnded("a", "omp", failed(CAPACITY)), api);
+  const pending = (await store.list())[0]!;
+  const restarted = createResumer({ store, history, now: () => clock, readSubscription, readResumeSettings: async () => labs });
+  await restarted.recover();
+  await restarted.attach(api);
+  assert.deepEqual((await store.list())[0], pending);
+  clock = new Date(pending.dueAt);
+  await Promise.all([restarted.tick(), restarted.resumeNow(api, "a", { id: pending.id, dueAt: pending.dueAt })]);
+  assert.equal(sent.length, 1);
+});
+
+test("a limit conversion during verification prevents the stale overload claim", async () => {
+  let replace = false;
+  const { resumer, api, sent } = await setup({ a: { provider: "omp" } }, {
+    readResumeSettings: async () => labs,
+    readSubscription: async (_api, _agent, _at, _launch, mode) => {
+      if (replace && mode !== "identity") await store.update("a", current => current ? { ...current, kind: undefined, overloadStep: undefined } : undefined);
+      return { auth: "subscription", status: "ready" };
+    },
+  });
+  await resumer.onTurnEnded(turnEnded("a", "omp", failed(CAPACITY)), api);
+  replace = true;
+  assert.equal((await resumer.resumeNow(api, "a", await pinOf(store, "a"))).result, "changed");
+  assert.equal(sent.length, 0);
+  assert.equal((await store.list())[0]!.kind, undefined);
+});
+
+test("unreadable resume settings neither make nor cancel overload retries; they wait until Labs reads again", async () => {
+  let settings: ResumeSettings | null = labs;
+  let throws = false;
+  const { resumer, api, sent } = await setup({ a: { provider: "omp" } }, {
+    readResumeSettings: async () => { if (throws) throw Error("EACCES"); return settings; },
+  });
+  await resumer.onTurnEnded(turnEnded("a", "omp", failed(CAPACITY)), api);
+  const job = (await store.list())[0]!;
+  for (const unreadable of [() => { settings = null; }, () => { settings = labs; throws = true; }]) {
+    unreadable();
+    await resumer.reconcileOverload();
+    clock = new Date(job.dueAt);
+    await resumer.tick();
+    assert.deepEqual(await resumer.resumeNow(api, "a", { id: job.id, dueAt: job.dueAt }), { result: "unavailable" });
+    assert.deepEqual(await store.list(), [job]);
+    throws = false;
+  }
+  await store.update("a", () => null);
+  settings = null;
+  await resumer.onTurnEnded(turnEnded("a", "omp", failed(CAPACITY)), api);
+  assert.deepEqual(await store.list(), [], "no new retry while Labs cannot be read");
+  assert.deepEqual([sent.length, (await history.list()).length], [0, 0]);
+  await store.update("a", () => job);
+  settings = labs;
+  await resumer.tick();
+  assert.equal(sent[0]!.text, continuePrompt({ kind: "overload", custom: null }));
+});
+
+test("an overload check that cannot read the CLI leaves the turn event Labs off would see", async () => {
+  const { resumer, api } = await setup({ a: { provider: "omp-sub" } }, { readResumeSettings: async () => labs });
+  await resumer.onTurnEnded(turnEnded("a", "omp-sub", { kind: "completed" }, closingNotice(ANTHROPIC_LIMIT)), api);
+  assert.equal((await store.list()).length, 1);
+  api.config.get = async () => { throw Error("daemon config unavailable"); };
+  await resumer.onTurnEnded(turnEnded("a", "omp-sub", { kind: "completed" }, closingNotice("API Error: 529 Overloaded.")), api);
+  assert.deepEqual(await store.list(), []);
+  assert.equal((await history.list())[0]!.reason, "turn_finished");
+});
+
+test("history names the kind of the reservation a plan ended", async () => {
+  let identity = "first";
+  const { resumer, api } = await setup({ a: { provider: "omp" } }, {
+    readResumeSettings: async () => labs,
+    readSubscription: async () => ({ auth: "subscription", status: "ready", identity }),
+  });
+  await resumer.onTurnEnded(turnEnded("a", "omp", failed(CAPACITY)), api);
+  identity = "second";
+  await resumer.onTurnEnded(turnEnded("a", "omp", failed(CHATGPT_LIMIT)), api);
+  const [entry] = await history.list();
+  assert.deepEqual([entry!.outcome, entry!.reason, entry!.kind], ["canceled", "account_changed", "overload"]);
+});
+
+test("a restart with Labs off retires persisted overload retries and keeps limit reservations", async () => {
+  const { resumer, api, readSubscription } = await setup({ a: { provider: "omp" }, b: { provider: "omp" } }, { readResumeSettings: async () => labs });
+  await resumer.onTurnEnded(turnEnded("a", "omp", failed(CAPACITY)), api);
+  await resumer.onTurnEnded(turnEnded("b", "omp", failed(CHATGPT_LIMIT)), api);
+  const restarted = createResumer({ store, history, now: () => clock, readSubscription, readResumeSettings: async () => DEFAULT_RESUME_SETTINGS });
+  await restarted.attach(api);
+  assert.deepEqual((await store.list()).map(job => [job.agentId, job.kind]), [["b", undefined]]);
+  assert.deepEqual((await history.list()).map(e => [e.agentId, e.reason, e.kind]), [["a", "overload_off", "overload"]]);
+});
+
+test("with Labs off an Anthropic overload notice is a finished turn, as before Labs existed", async () => {
+  const { resumer, api } = await setup({ a: { provider: "omp-sub" } });
+  await resumer.onTurnEnded(turnEnded("a", "omp-sub", { kind: "completed" }, closingNotice(ANTHROPIC_LIMIT)), api);
+  assert.equal((await store.list()).length, 1);
+  await resumer.onTurnEnded(turnEnded("a", "omp-sub", { kind: "completed" }, closingNotice("API Error: Repeated 529 Overloaded errors. The API is at capacity — this is usually temporary.")), api);
+  assert.deepEqual(await store.list(), []);
+  assert.equal((await history.list())[0]!.reason, "turn_finished");
+});
+
+test("a switch turned off after planning read it retires the overload retry just written, judged by the row stored then", async () => {
+  // Labs is read by the overload check, before and after usage, and once more after the write;
+  // provider settings by the turn event, by planning and once more after the write.
+  const run = async (agentId: string, labsAfter: (() => Promise<boolean | null>) | null, providerOff = false, outcome = failed(CAPACITY)) => {
+    let labsReads = 0, providerReads = 0;
+    const { resumer, api } = await setup({ [agentId]: { provider: "omp" } }, {
+      readResumeSettings: async () => {
+        if (++labsReads < 4 || !labsAfter) return labs;
+        const on = await labsAfter();
+        return on === null ? null : { ...labs, overloadRetry: on };
+      },
+      readSettings: async () => (++providerReads < 3 || !providerOff ? DEFAULT_PROVIDER_SETTINGS : { ...DEFAULT_PROVIDER_SETTINGS, disabledProviders: ["omp"] }),
+    });
+    labsReads = 0; providerReads = 0;
+    await resumer.onTurnEnded(turnEnded(agentId, "omp", outcome), api);
+    const row = (await store.list()).find(job => job.agentId === agentId);
+    const ended = (await history.list()).filter(e => e.agentId === agentId).map(e => [e.reason, e.kind ?? null]);
+    return { row, ended };
+  };
+  assert.deepEqual((await run("off", async () => false)).ended, [["overload_off", "overload"]]);
+  const provider = await run("provider", null, true);
+  assert.deepEqual([provider.row, provider.ended], [undefined, [["provider_off", "overload"]]]);
+  // Planned again as a limit before the re-check: a limit reservation is not Labs' to cancel.
+  const converted = await run("converted", async () => {
+    await store.update("converted", current => current ? { ...current, kind: undefined, overloadStep: undefined } : undefined);
+    return false;
+  });
+  assert.deepEqual([converted.row?.kind, converted.ended], [undefined, []]);
+  const unreadable = await run("unreadable", async () => null);
+  assert.deepEqual([unreadable.row?.kind, unreadable.ended], ["overload", []]);
+  // A switch turned off before the write is judged by the row stored then, for a limit row too.
+  const limit = await run("limit", null, true, failed(CHATGPT_LIMIT));
+  assert.deepEqual([limit.row, limit.ended], [undefined, [["provider_off", null]]]);
+});
+
+test("a background switch turned off while a reservation is being planned cancels the stored row", async () => {
+  let settings = { ...DEFAULT_PROVIDER_SETTINGS, resumeBackground: true };
+  let hold = false;
+  let reached!: () => void;
+  const reading = new Promise<void>((resolve) => { reached = resolve; });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const { api, resumer } = await setup({ bg: { provider: "omp", workspaceId: "wks-bg" } }, {
+    readSettings: async () => settings,
+    backgroundWorkspaces: ["wks-bg"],
+    duringWorkspaceRead: async () => {
+      if (!hold) return;
+      hold = false;
+      reached();
+      await gate;
+    },
+  });
+  hold = true;
+  const scheduling = resumer.onTurnEnded(turnEnded("bg", "omp", failed(CHATGPT_LIMIT)), api);
+  await reading;
+  // The sweep runs before the row exists, so only the write's own re-read can see the switch.
+  settings = { ...DEFAULT_PROVIDER_SETTINGS };
+  await resumer.reconcileProviders();
+  release();
+  await scheduling;
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await recorded(), ["bg canceled/background_off"]);
+});
+
+test("a provider switch turned off while a limit reservation is being planned cancels the stored row", async () => {
+  let settings = { ...DEFAULT_PROVIDER_SETTINGS, resumeBackground: true };
+  let hold = false;
+  let reached!: () => void;
+  const reading = new Promise<void>((resolve) => { reached = resolve; });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const { api, resumer } = await setup({ c1: { provider: "omp", workspaceId: "wks-1" } }, {
+    readSettings: async () => settings,
+    duringWorkspaceRead: async () => {
+      if (!hold) return;
+      hold = false;
+      reached();
+      await gate;
+    },
+  });
+  hold = true;
+  const scheduling = resumer.onTurnEnded(turnEnded("c1", "omp", failed(CHATGPT_LIMIT)), api);
+  await reading;
+  settings = { ...settings, disabledProviders: ["omp"] };
+  await resumer.reconcileProviders();
+  release();
+  await scheduling;
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await recorded(), ["c1 canceled/provider_off"]);
+});
+
+const SUBAGENT_LABEL = { "paseo.parent-agent-id": "parent-1" };
+
+test("foreground subagent limit and overload stops make no reservation without reading timeline or subscription", async () => {
+  let inspections = 0;
+  const { api, resumer, timelineReads, workspaceReads } = await setup({
+    sub: { provider: "omp", background: false, workspaceId: "wks-1", labels: SUBAGENT_LABEL },
+    csub: { provider: "omp", background: false, workspaceId: "wks-1", labels: SUBAGENT_LABEL },
+  }, {
+    readResumeSettings: async () => labs,
+    readSubscription: async () => {
+      inspections += 1;
+      return { auth: "subscription", status: "ready", identity: "account" };
+    },
+  });
+  timelineReads.length = 0;
+  await resumer.onTurnEnded(turnEnded("sub", "omp", failed(CHATGPT_LIMIT), undefined, "parent-1"), api);
+  await resumer.onTurnEnded(turnEnded("sub", "omp", failed(CAPACITY), undefined, "parent-1"), api);
+  await resumer.onTurnEnded(turnEnded("csub", "omp", { kind: "completed" }, closingNotice(ANTHROPIC_LIMIT), "parent-1"), api);
+
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(timelineReads, []);
+  assert.equal(workspaceReads(), 0);
+  assert.equal(inspections, 0);
+});
+
+test("defense-in-depth skips a subagent from its snapshot label even when turn_ended omits parentAgentId", async () => {
+  let inspections = 0;
+  const { api, resumer, workspaceReads } = await setup({
+    sub: { provider: "omp", background: false, workspaceId: "wks-1", labels: SUBAGENT_LABEL },
+  }, {
+    readResumeSettings: async () => labs,
+    readSubscription: async () => {
+      inspections += 1;
+      return { auth: "subscription", status: "ready", identity: "account" };
+    },
+  });
+  await resumer.onTurnEnded(turnEnded("sub", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.onTurnEnded(turnEnded("sub", "omp", failed(CAPACITY)), api);
+
+  assert.deepEqual(await store.list(), []);
+  assert.equal(workspaceReads(), 0);
+  assert.equal(inspections, 0);
+});
+
+test("background subagents get no reservation even with Resume background agents turned on", async () => {
+  const on = { ...DEFAULT_PROVIDER_SETTINGS, resumeBackground: true };
+  const { api, resumer } = await setup({
+    bgSub: { provider: "omp", background: true, labels: SUBAGENT_LABEL },
+    wksSub: { provider: "omp", workspaceId: "wks-bg", labels: SUBAGENT_LABEL },
+  }, {
+    readSettings: async () => on,
+    backgroundWorkspaces: ["wks-bg"],
+  });
+  await resumer.onTurnEnded(turnEnded("bgSub", "omp", failed(CHATGPT_LIMIT), undefined, "parent-1"), api);
+  await resumer.onTurnEnded(turnEnded("wksSub", "omp", failed(CHATGPT_LIMIT)), api);
+
+  assert.deepEqual(await store.list(), []);
+});
+
+test("blank or whitespace-only parent-agent labels and IDs still schedule normally", async () => {
+  const { api, resumer } = await setup({
+    a1: { provider: "omp", labels: { "paseo.parent-agent-id": "" } },
+    a2: { provider: "omp", labels: { "paseo.parent-agent-id": "   " } },
+  });
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT), undefined, ""), api);
+  await resumer.onTurnEnded(turnEnded("a2", "omp", failed(CHATGPT_LIMIT), undefined, " \t "), api);
+
+  assert.deepEqual(
+    (await store.list()).map((job) => [job.agentId, job.dueAt]).sort(),
+    [["a1", RESET_DUE], ["a2", RESET_DUE]],
+  );
+});
+
+test("a subagent that received a direct user message stays excluded", async () => {
+  const { api, resumer } = await setup({
+    sub: { provider: "omp", labels: SUBAGENT_LABEL, lastUserMessageAt: "2026-10-06T02:55:00.000Z" },
+  });
+  await resumer.onTurnEnded(turnEnded("sub", "omp", failed(CHATGPT_LIMIT), undefined, "parent-1"), api);
+  await resumer.onTurnEnded(turnEnded("sub", "omp", failed(CHATGPT_LIMIT)), api);
+
+  assert.deepEqual(await store.list(), []);
+});
+
+test("startup and rescan recovery skip subagents without reading workspaces or timelines, even with background agents on", async () => {
+  let settings = { ...DEFAULT_PROVIDER_SETTINGS };
+  const { agents, resumer, timelineReads, workspaceReads } = await setup({
+    subErr: { provider: "omp", status: "error", lastError: CHATGPT_LIMIT, workspaceId: "wks-sub", labels: SUBAGENT_LABEL },
+    subIdle: { provider: "omp", status: "idle", workspaceId: "wks-sub", labels: SUBAGENT_LABEL },
+    subBg: { provider: "omp", status: "error", lastError: CHATGPT_LIMIT, background: true, labels: SUBAGENT_LABEL },
+  }, {
+    readSettings: async () => settings,
+    timelines: { subIdle: closingNotice(ANTHROPIC_LIMIT) },
+  });
+  assert.deepEqual(await store.list(), []);
+  assert.equal(workspaceReads(), 0);
+  assert.deepEqual(timelineReads, []);
+
+  settings = { ...DEFAULT_PROVIDER_SETTINGS, resumeBackground: true };
+  await resumer.scanIfAttached();
+  assert.deepEqual(await store.list(), []);
+  assert.equal(workspaceReads(), 0);
+  assert.deepEqual(timelineReads, []);
+
+  agents.set("top", { provider: "omp", status: "error", lastError: CHATGPT_LIMIT });
+  await resumer.scanIfAttached();
+  assert.deepEqual((await store.list()).map((job) => job.agentId), ["top"]);
+});
+
+test("due-time tick cancels pre-existing subagent reservations with reason subagent before background, state, or usage checks", async () => {
+  let inspections = 0;
+  let settings = { ...DEFAULT_PROVIDER_SETTINGS, resumeBackground: true };
+  const base = { provider: "omp", resetAt: null, dueAt: RESET_DUE, baseline: "2026-10-06T02:00:00.000Z", attempts: 0, state: "pending" as const };
+  await writeFile(join(dir, "jobs.json"), JSON.stringify({
+    version: 1,
+    jobs: [
+      { ...base, agentId: "fg", enabled: true },
+      { ...base, agentId: "off", enabled: false },
+      { ...base, agentId: "busy", enabled: true },
+      { ...base, agentId: "bg", enabled: true, background: true },
+      { ...base, agentId: "goneBg", enabled: true, background: true },
+      { ...base, agentId: "gonePlain", enabled: true },
+    ],
+  }));
+  const { resumer, sent, workspaceReads } = await setup({
+    fg: { provider: "omp", title: "Foreground sub", workspaceId: "wks-1", labels: SUBAGENT_LABEL },
+    off: { provider: "omp", workspaceId: "wks-1", labels: SUBAGENT_LABEL },
+    busy: { provider: "omp", status: "running", workspaceId: "wks-1", labels: SUBAGENT_LABEL },
+    bg: { provider: "omp", background: true, workspaceId: "wks-bg", labels: SUBAGENT_LABEL },
+  }, {
+    readSettings: async () => settings,
+    backgroundWorkspaces: ["wks-bg"],
+    readSubscription: async () => {
+      inspections += 1;
+      return { auth: "subscription", status: "ready", identity: "account" };
+    },
+  });
+
+  // Flip background off without sweeping so deliver() itself must prioritize subagent over background_off.
+  settings = { ...DEFAULT_PROVIDER_SETTINGS };
+  clock = new Date(RESET_DUE);
+  await resumer.tick();
+
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(sent, []);
+  assert.equal(workspaceReads(), 0);
+  assert.equal(inspections, 0);
+  assert.deepEqual(await recorded(), [
+    "fg canceled/subagent",
+    "off canceled/subagent",
+    "busy canceled/subagent",
+    "bg canceled/subagent",
+    "goneBg canceled/background_off",
+    "gonePlain canceled/agent_missing",
+  ]);
+  assert.equal((await history.list()).find((entry) => entry.agentId === "fg")?.title, "Foreground sub");
+});
+
+test("Resume now cancels a pre-existing subagent reservation immediately with manual trigger and no usage check", async () => {
+  let inspections = 0;
+  let settings = { ...DEFAULT_PROVIDER_SETTINGS, resumeBackground: true };
+  await writeFile(join(dir, "jobs.json"), JSON.stringify({
+    version: 1,
+    jobs: [{
+      agentId: "sub", provider: "omp", resetAt: null, dueAt: RESET_DUE,
+      baseline: "2026-10-06T02:00:00.000Z", attempts: 0, state: "pending", enabled: false, background: true,
+    }],
+  }));
+  const { api, resumer, sent, workspaceReads } = await setup({
+    sub: { provider: "omp", title: "Delegated worker", status: "running", background: true, workspaceId: "wks-bg", labels: SUBAGENT_LABEL },
+  }, {
+    readSettings: async () => settings,
+    backgroundWorkspaces: ["wks-bg"],
+    readSubscription: async () => {
+      inspections += 1;
+      return { auth: "subscription", status: "ready", identity: "account" };
+    },
+  });
+
+  settings = { ...DEFAULT_PROVIDER_SETTINGS };
+  assert.deepEqual(await resumer.resumeNow(api, "sub", await pinOf(store, "sub")), { result: "canceled", reason: "subagent" });
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(sent, []);
+  assert.equal(workspaceReads(), 0);
+  assert.equal(inspections, 0);
+  assert.deepEqual(await recorded(), ["sub canceled/subagent (manual)"]);
+  assert.equal((await history.list())[0]?.title, "Delegated worker");
+});
+
+test("pre-existing pending, sent, and sending subagent rows still clean up accurately on turn_ended", async () => {
+  let inspections = 0;
+  const { api, agents, resumer, timelineReads } = await setup({
+    s1: { provider: "omp", labels: SUBAGENT_LABEL },
+    s2: { provider: "omp", labels: SUBAGENT_LABEL },
+    s3: { provider: "omp", labels: SUBAGENT_LABEL },
+    s4: { provider: "omp", labels: SUBAGENT_LABEL },
+    s5: { provider: "omp", labels: SUBAGENT_LABEL },
+  }, {
+    readSubscription: async () => {
+      inspections += 1;
+      return { auth: "subscription", status: "ready", identity: "account" };
+    },
+  });
+  const seed = (agentId: string, provider: string, state: "pending" | "sent" | "sending") =>
+    store.update(agentId, () => ({
+      id: `job-${agentId}`, agentId, provider, resetAt: "2026-10-06T05:00:00.000Z", dueAt: RESET_DUE,
+      baseline: "2026-10-06T02:00:00.000Z", attempts: 0, retries: 0, state, enabled: true,
+    }));
+
+  // 1. pending + finished turn -> canceled/turn_finished
+  await seed("s1", "omp", "pending");
+  await resumer.onTurnEnded(turnEnded("s1", "omp", { kind: "completed" }, undefined, "parent-1"), api);
+  assert.equal((await store.list()).find((j) => j.agentId === "s1"), undefined);
+  assert.deepEqual(await recorded(), ["s1 canceled/turn_finished"]);
+
+  // 2. sent + finished turn -> cleared silently
+  await seed("s2", "omp", "sent");
+  await resumer.onTurnEnded(turnEnded("s2", "omp", { kind: "completed" }, undefined, "parent-1"), api);
+  assert.equal((await store.list()).find((j) => j.agentId === "s2"), undefined);
+  assert.deepEqual(await recorded(), ["s1 canceled/turn_finished"]);
+
+  // 3. pending + new_message + limit stop -> canceled/new_message and does not schedule
+  await seed("s3", "omp", "pending");
+  agents.set("s3", { provider: "omp", labels: SUBAGENT_LABEL, lastUserMessageAt: "2026-10-06T03:30:00.000Z" });
+  await resumer.onTurnEnded(turnEnded("s3", "omp", failed(CHATGPT_LIMIT), undefined, "parent-1"), api);
+  assert.equal((await store.list()).find((j) => j.agentId === "s3"), undefined);
+  assert.deepEqual(await recorded(), ["s1 canceled/turn_finished", "s3 canceled/new_message"]);
+
+  // 4. pending + limit stop without new message -> neither mis-canceled as turn_finished nor replanned
+  await seed("s4", "omp", "pending");
+  const beforeS4 = (await store.list()).find((j) => j.agentId === "s4");
+  await resumer.onTurnEnded(turnEnded("s4", "omp", { kind: "completed" }, closingNotice(ANTHROPIC_LIMIT), "parent-1"), api);
+  assert.deepEqual((await store.list()).find((j) => j.agentId === "s4"), beforeS4);
+  assert.deepEqual(await recorded(), ["s1 canceled/turn_finished", "s3 canceled/new_message"]);
+
+  // 5. sending -> fast-path skips timeline read and leaves sending claim untouched
+  await seed("s5", "omp", "sending");
+  timelineReads.length = 0;
+  await resumer.onTurnEnded(turnEnded("s5", "omp", { kind: "completed" }, undefined, "parent-1"), api);
+  assert.deepEqual(timelineReads, []);
+  assert.equal((await store.list()).find((j) => j.agentId === "s5")?.state, "sending");
+
+  assert.equal(inspections, 0);
+});
+
+test("rememberSession skips caching launch context for subagents", async () => {
+  const seen = new Map<string, unknown>();
+  const { api, resumer } = await setup({
+    "sub-id": { provider: "omp" },
+    "top-id": { provider: "omp" },
+  }, {
+    readSubscription: async (_api, agent, _at, launch) => {
+      seen.set(agent.id, launch);
+      return { auth: "subscription", status: "ready", identity: "account" };
+    },
+  });
+
+  resumer.rememberSession({
+    agentId: "sub-id",
+    provider: "omp",
+    purpose: "interactive",
+    env: { XDG_DATA_HOME: join(dir, "sub-home"), OPENAI_API_KEY: "key-sub" },
+    labels: SUBAGENT_LABEL,
+  });
+  resumer.rememberSession({
+    agentId: "top-id",
+    provider: "omp",
+    purpose: "interactive",
+    env: { XDG_DATA_HOME: join(dir, "top-home"), OPENAI_API_KEY: "key-top" },
+    labels: {},
+  });
+
+  await resumer.onTurnEnded(turnEnded("sub-id", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.onTurnEnded(turnEnded("top-id", "omp", failed(CHATGPT_LIMIT)), api);
+
+  assert.equal(seen.get("sub-id"), undefined);
+  assert.deepEqual(seen.get("top-id"), { env: { XDG_DATA_HOME: join(dir, "top-home") }, authEnv: { OPENAI_API_KEY: true } });
+});
+
+test("startup attach and background-off reconciliation leave live background subagents for due-time or Resume now delivery", async () => {
+  let inspections = 0;
+  let settings: ProviderSettings = { ...DEFAULT_PROVIDER_SETTINGS, disabledProviders: ["omp-reserve"] };
+  const base = { resetAt: null, dueAt: RESET_DUE, baseline: "2026-10-06T02:00:00.000Z", attempts: 0, state: "pending" as const, enabled: true, background: true };
+  await writeFile(join(dir, "jobs.json"), JSON.stringify({
+    version: 1,
+    jobs: [
+      { ...base, agentId: "bgSubFuture", provider: "omp" },
+      { ...base, agentId: "bgSubDue", provider: "omp", dueAt: "2026-10-06T02:30:00.000Z" },
+      { ...base, agentId: "offProviderSub", provider: "omp-reserve" },
+      { ...base, agentId: "goneBg", provider: "omp" },
+      { ...base, agentId: "topBg", provider: "omp" },
+    ],
+  }));
+  const { api, resumer, workspaceReads } = await setup({
+    bgSubFuture: { provider: "omp", title: "Future background worker", background: true, workspaceId: "wks-bg", labels: SUBAGENT_LABEL },
+    bgSubDue: { provider: "omp", title: "Due background worker", background: true, workspaceId: "wks-bg", labels: SUBAGENT_LABEL },
+    offProviderSub: { provider: "omp-reserve", title: "Off-provider sub", background: true, workspaceId: "wks-bg", labels: SUBAGENT_LABEL },
+    topBg: { provider: "omp", title: "Top background agent", background: true, workspaceId: "wks-bg" },
+    toggleSub: { provider: "omp", title: "Toggled worker", background: true, workspaceId: "wks-bg", labels: SUBAGENT_LABEL },
+  }, {
+    readSettings: async () => settings,
+    backgroundWorkspaces: ["wks-bg"],
+    readSubscription: async () => {
+      inspections += 1;
+      return { auth: "subscription", status: "ready", identity: "account" };
+    },
+  });
+
+  // Startup attach cancels disabled-provider and confirmed non-subagent background rows, and its
+  // tick cancels the already-due subagent; the future-due subagent stays pending for Resume now.
+  assert.deepEqual((await store.list()).map((job) => job.agentId), ["bgSubFuture"]);
+  assert.equal(workspaceReads(), 0);
+  assert.equal(inspections, 0);
+  assert.deepEqual(await recorded(), [
+    "offProviderSub canceled/provider_off",
+    "goneBg canceled/background_off",
+    "topBg canceled/background_off",
+    "bgSubDue canceled/subagent",
+  ]);
+  assert.equal((await history.list()).find((entry) => entry.agentId === "bgSubDue")?.title, "Due background worker");
+
+  assert.deepEqual(await resumer.resumeNow(api, "bgSubFuture", await pinOf(store, "bgSubFuture")), { result: "canceled", reason: "subagent" });
+  assert.deepEqual(await store.list(), []);
+  assert.equal(workspaceReads(), 0);
+  assert.equal(inspections, 0);
+  assert.equal((await history.list()).find((entry) => entry.agentId === "bgSubFuture")?.title, "Future background worker");
+
+  // Toggling Resume background agents off after attach also leaves a live subagent for delivery.
+  settings = { ...DEFAULT_PROVIDER_SETTINGS, resumeBackground: true };
+  await store.update("toggleSub", () => ({
+    id: "job-toggleSub", agentId: "toggleSub", provider: "omp", resetAt: null, dueAt: RESET_DUE,
+    baseline: "2026-10-06T02:00:00.000Z", attempts: 0, retries: 0, state: "pending", enabled: true, background: true,
+  }));
+  settings = { ...DEFAULT_PROVIDER_SETTINGS };
+  await resumer.reconcileProviders();
+  assert.deepEqual((await store.list()).map((job) => job.agentId), ["toggleSub"]);
+
+  clock = new Date(RESET_DUE);
+  await resumer.tick();
+  assert.deepEqual(await store.list(), []);
+  assert.equal(workspaceReads(), 0);
+  assert.equal(inspections, 0);
+  assert.deepEqual(await recorded(), [
+    "offProviderSub canceled/provider_off",
+    "goneBg canceled/background_off",
+    "topBg canceled/background_off",
+    "bgSubDue canceled/subagent",
+    "bgSubFuture canceled/subagent (manual)",
+    "toggleSub canceled/subagent",
+  ]);
+  assert.equal((await history.list()).find((entry) => entry.agentId === "toggleSub")?.title, "Toggled worker");
+});
+
+test("reconcileProviders never falls back to background_off when API is unattached or agent refresh fails", async () => {
+  const settings: ProviderSettings = { ...DEFAULT_PROVIDER_SETTINGS, disabledProviders: ["omp-reserve"] };
+  const base = { resetAt: null, dueAt: RESET_DUE, baseline: "2026-10-06T02:00:00.000Z", attempts: 0, state: "pending" as const, enabled: true, background: true };
+  await writeFile(join(dir, "jobs.json"), JSON.stringify({
+    version: 1,
+    jobs: [
+      { ...base, agentId: "bgSub", provider: "omp" },
+      { ...base, agentId: "offSub", provider: "omp-reserve" },
+    ],
+  }));
+  const agents = new Map<string, Partial<PaseoAgent>>([
+    ["bgSub", { provider: "omp", title: "Subagent", background: true, labels: SUBAGENT_LABEL }],
+    ["offSub", { provider: "omp-reserve", background: true, labels: SUBAGENT_LABEL }],
+  ]);
+  const fakeOptions: FakeOptions = {};
+  const { api } = fakePaseo(agents, fakeOptions);
+  const resumer = createResumer({ store, history, now: () => clock, readSettings: async () => settings });
+
+  // Pre-attach: disabled provider cancels, while background subagent stays for attach/delivery.
+  await resumer.reconcileProviders();
+  assert.deepEqual((await store.list()).map((job) => job.agentId), ["bgSub"]);
+  assert.deepEqual(await recorded(), ["offSub canceled/provider_off"]);
+
+  // Transient snapshot failure after attach also leaves the background subagent untouched.
+  fakeOptions.refreshError = new Error("transient refresh error");
+  await resumer.attach(api);
+  assert.deepEqual((await store.list()).map((job) => job.agentId), ["bgSub"]);
+  assert.deepEqual(await recorded(), ["offSub canceled/provider_off"]);
+
+  // Once snapshots work again, Resume now cancels it with subagent (not background_off).
+  fakeOptions.refreshError = undefined;
+  assert.deepEqual(await resumer.resumeNow(api, "bgSub", await pinOf(store, "bgSub")), { result: "canceled", reason: "subagent" });
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await recorded(), ["offSub canceled/provider_off", "bgSub canceled/subagent (manual)"]);
+});
+
+test("a connection-closed agent refresh during reconcileProviders does not block later provider-off cancellations", async () => {
+  const settings: ProviderSettings = { ...DEFAULT_PROVIDER_SETTINGS, disabledProviders: ["omp-reserve"] };
+  const base = { resetAt: null, dueAt: RESET_DUE, baseline: "2026-10-06T02:00:00.000Z", attempts: 0, state: "pending" as const, enabled: true };
+  await writeFile(join(dir, "jobs.json"), JSON.stringify({
+    version: 1,
+    jobs: [
+      { ...base, agentId: "bgFirst", provider: "omp", background: true },
+      { ...base, agentId: "offLater", provider: "omp-reserve" },
+    ],
+  }));
+  const closed = new Error("Daemon client closed");
+  await setup({
+    bgFirst: { provider: "omp", background: true, labels: SUBAGENT_LABEL },
+    offLater: { provider: "omp-reserve" },
+  }, {
+    readSettings: async () => settings,
+    refreshError: closed,
+  });
+
+  assert.deepEqual((await store.list()).map((job) => job.agentId), ["bgFirst"]);
+  assert.deepEqual(await recorded(), ["offLater canceled/provider_off"]);
+});
+
+test("reconcileProviders does not cancel a new background reservation created after background resumption is re-enabled mid-refresh", async () => {
+  let settings: ProviderSettings = { ...DEFAULT_PROVIDER_SETTINGS, resumeBackground: true };
+  let hold = false;
+  let reached!: () => void;
+  const refreshing = new Promise<void>((resolve) => { reached = resolve; });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const { resumer } = await setup({
+    bg: { provider: "omp", background: true },
+  }, {
+    readSettings: async () => settings,
+    duringAgentRefresh: async (agentId) => {
+      if (agentId !== "bg" || !hold) return;
+      hold = false;
+      reached();
+      await gate;
+    },
+  });
+  await store.update("bg", () => ({
+    id: "old-bg", agentId: "bg", provider: "omp", resetAt: null, dueAt: RESET_DUE,
+    baseline: "2026-10-06T02:00:00.000Z", attempts: 0, retries: 0, state: "pending", enabled: true, background: true,
+  }));
+
+  settings = { ...DEFAULT_PROVIDER_SETTINGS };
+  hold = true;
+  const reconciling = resumer.reconcileProviders();
+  await refreshing;
+
+  // User turns background resumption back on and a replacement reservation is saved while refresh was paused.
+  settings = { ...DEFAULT_PROVIDER_SETTINGS, resumeBackground: true };
+  await store.update("bg", () => ({
+    id: "new-bg", agentId: "bg", provider: "omp", resetAt: null, dueAt: RESET_DUE,
+    baseline: "2026-10-06T02:00:00.000Z", attempts: 0, retries: 0, state: "pending", enabled: true, background: true,
+  }));
+  release();
+  await reconciling;
+
+  assert.equal((await store.list()).find((job) => job.agentId === "bg")?.id, "new-bg");
+  assert.deepEqual(await recorded(), []);
+});
+
+test("hook parentAgentId prevents replanning a legacy subagent row even when the refreshed snapshot omits labels", async () => {
+  let inspections = 0;
+  const { api, resumer } = await setup({
+    p1: { provider: "omp" },
+    s1: { provider: "omp" },
+    p2: { provider: "omp", lastUserMessageAt: "2026-10-06T03:30:00.000Z" },
+  }, {
+    readSubscription: async () => {
+      inspections += 1;
+      return { auth: "subscription", status: "ready", identity: "account" };
+    },
+  });
+  const seed = (agentId: string, state: "pending" | "sent") =>
+    store.update(agentId, () => ({
+      id: `job-${agentId}`, agentId, provider: "omp", resetAt: "2026-10-06T04:00:00.000Z", dueAt: "2026-10-06T04:02:00.000Z",
+      baseline: "2026-10-06T02:00:00.000Z", attempts: 0, retries: 0, state, enabled: true,
+    }));
+
+  await seed("p1", "pending");
+  const beforeP1 = (await store.list()).find((job) => job.agentId === "p1");
+  await resumer.onTurnEnded(turnEnded("p1", "omp", failed(CHATGPT_LIMIT), undefined, "parent-1"), api);
+  assert.deepEqual((await store.list()).find((job) => job.agentId === "p1"), beforeP1);
+
+  await seed("s1", "sent");
+  const beforeS1 = (await store.list()).find((job) => job.agentId === "s1");
+  await resumer.onTurnEnded(turnEnded("s1", "omp", failed(CHATGPT_LIMIT), undefined, "parent-1"), api);
+  assert.deepEqual((await store.list()).find((job) => job.agentId === "s1"), beforeS1);
+
+  await seed("p2", "pending");
+  await resumer.onTurnEnded(turnEnded("p2", "omp", failed(CHATGPT_LIMIT), undefined, "parent-1"), api);
+  assert.equal((await store.list()).find((job) => job.agentId === "p2"), undefined);
+  assert.deepEqual(await recorded(), ["p2 canceled/new_message"]);
+  assert.equal(inspections, 0);
+});
+
+test("legacy subagent turn-end cleanup acts only on the reservation seen before reading the timeline", async () => {
+  let replaced = false;
+  const { api, resumer } = await setup({
+    sub: { provider: "omp", labels: SUBAGENT_LABEL },
+  }, {
+    duringTimelineRead: async (agentId) => {
+      if (agentId !== "sub" || replaced) return;
+      replaced = true;
+      await store.update("sub", () => ({
+        id: "replacement-2", agentId: "sub", provider: "omp", resetAt: "2026-10-06T05:00:00.000Z", dueAt: RESET_DUE,
+        baseline: "2026-10-06T02:00:00.000Z", attempts: 0, retries: 0, state: "pending", enabled: true,
+      }));
+    },
+  });
+  await store.update("sub", () => ({
+    id: "legacy-1", agentId: "sub", provider: "omp", resetAt: "2026-10-06T05:00:00.000Z", dueAt: RESET_DUE,
+    baseline: "2026-10-06T02:00:00.000Z", attempts: 0, retries: 0, state: "pending", enabled: true,
+  }));
+
+  await resumer.onTurnEnded(turnEnded("sub", "omp", { kind: "completed" }, undefined, "parent-1"), api);
+  assert.equal((await store.list()).find((job) => job.agentId === "sub")?.id, "replacement-2");
+  assert.deepEqual(await recorded(), []);
+});
+
+test("delivery cancels with subagent when a parent link is added during the usage check", async () => {
+  let duringUsage: (agentId: string) => void = () => {};
+  const { api, agents, resumer, sent } = await setup({
+    a1: { provider: "omp", title: "Adopted auto" },
+    a2: { provider: "omp", title: "Adopted manual" },
+  }, {
+    readSubscription: async (_api, agent, _at, _launch, mode) => {
+      if (mode !== "identity") duringUsage(agent.id);
+      return { auth: "subscription", status: "ready", identity: "account" };
+    },
+  });
+
+  await resumer.onTurnEnded(turnEnded("a1", "omp", failed(CHATGPT_LIMIT)), api);
+  await resumer.onTurnEnded(turnEnded("a2", "omp", failed(CHATGPT_LIMIT)), api);
+
+  duringUsage = (agentId) => {
+    const existing = agents.get(agentId);
+    if (existing) agents.set(agentId, { ...existing, labels: SUBAGENT_LABEL });
+  };
+
+  // Manual Resume now
+  assert.deepEqual(await resumer.resumeNow(api, "a2", await pinOf(store, "a2")), { result: "canceled", reason: "subagent" });
+  assert.deepEqual(sent, []);
+  assert.equal((await history.list()).find((entry) => entry.agentId === "a2")?.title, "Adopted manual");
+
+  // Automatic due-time tick
+  clock = new Date(RESET_DUE);
+  await resumer.tick();
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await recorded(), [
+    "a2 canceled/subagent (manual)",
+    "a1 canceled/subagent",
+  ]);
+  assert.equal((await history.list()).find((entry) => entry.agentId === "a1")?.title, "Adopted auto");
+});
+
+test("delivery re-reads provider, background and Labs settings after the final agent refresh before claiming", async () => {
+  let settings: ProviderSettings | null = { ...DEFAULT_PROVIDER_SETTINGS, resumeBackground: true };
+  let resumeSettings: ResumeSettings | null = labs;
+  let onFinalRefresh: (() => void) | undefined;
+  let refreshCount = 0;
+  const { api, resumer, sent } = await setup({
+    p1: { provider: "omp", title: "Provider off" },
+    b1: { provider: "omp", title: "Background off", background: true },
+    l1: { provider: "omp", title: "Labs off" },
+    u1: { provider: "omp", title: "Unreadable settings" },
+  }, {
+    readSettings: async () => settings,
+    readResumeSettings: async () => resumeSettings,
+    readSubscription: async () => ({ auth: "subscription", status: "ready", identity: "account" }),
+    duringAgentRefresh: async () => {
+      refreshCount += 1;
+      // Only trigger on the post-usage final refresh (second refresh inside deliver).
+      if (refreshCount === 2) onFinalRefresh?.();
+    },
+  });
+
+  // 1. Provider turned off during final agent refresh (manual Resume now)
+  await resumer.onTurnEnded(turnEnded("p1", "omp", failed(CHATGPT_LIMIT)), api);
+  refreshCount = 0;
+  onFinalRefresh = () => { settings = { ...DEFAULT_PROVIDER_SETTINGS, disabledProviders: ["omp"] }; };
+  assert.deepEqual(await resumer.resumeNow(api, "p1", await pinOf(store, "p1")), { result: "canceled", reason: "provider_off" });
+  assert.deepEqual(sent, []);
+
+  // 2. Background switch turned off during final agent refresh (automatic tick)
+  settings = { ...DEFAULT_PROVIDER_SETTINGS, resumeBackground: true };
+  onFinalRefresh = undefined;
+  await resumer.onTurnEnded(turnEnded("b1", "omp", failed(CHATGPT_LIMIT)), api);
+  refreshCount = 0;
+  onFinalRefresh = () => { settings = { ...DEFAULT_PROVIDER_SETTINGS }; };
+  clock = new Date(RESET_DUE);
+  await resumer.tick();
+  assert.deepEqual(sent, []);
+  assert.equal((await store.list()).find((job) => job.agentId === "b1"), undefined);
+
+  // 3. Labs turned off during final agent refresh on overload reservation (manual Resume now)
+  settings = { ...DEFAULT_PROVIDER_SETTINGS, resumeBackground: true };
+  resumeSettings = labs;
+  onFinalRefresh = undefined;
+  clock = START;
+  await resumer.onTurnEnded(turnEnded("l1", "omp", failed(CAPACITY)), api);
+  refreshCount = 0;
+  onFinalRefresh = () => { resumeSettings = { ...labs, overloadRetry: false }; };
+  assert.deepEqual(await resumer.resumeNow(api, "l1", await pinOf(store, "l1")), { result: "canceled", reason: "overload_off" });
+  assert.deepEqual(sent, []);
+
+  // 4. Provider settings become unreadable during final agent refresh (holds without sending)
+  settings = { ...DEFAULT_PROVIDER_SETTINGS, resumeBackground: true };
+  resumeSettings = labs;
+  onFinalRefresh = undefined;
+  await resumer.onTurnEnded(turnEnded("u1", "omp", failed(CHATGPT_LIMIT)), api);
+  refreshCount = 0;
+  onFinalRefresh = () => { settings = null; };
+  assert.deepEqual(await resumer.resumeNow(api, "u1", await pinOf(store, "u1")), { result: "unavailable" });
+  assert.deepEqual(sent, []);
+  assert.equal((await store.list()).find((job) => job.agentId === "u1")?.state, "pending");
+
+  assert.deepEqual(await recorded(), [
+    "p1 canceled/provider_off (manual)",
+    "b1 canceled/background_off",
+    "l1 canceled/overload_off (manual)",
+  ]);
+});
+
+test("delivery retries a failed workspace background check in Step 11 for pre-upgrade rows", async () => {
+  await writeFile(join(dir, "jobs.json"), JSON.stringify({
+    version: 1,
+    jobs: [
+      { agentId: "w1", provider: "omp", resetAt: null, dueAt: RESET_DUE, baseline: "2026-10-06T02:00:00.000Z", attempts: 0, state: "pending", enabled: true },
+      { agentId: "w2", provider: "omp", resetAt: null, dueAt: RESET_DUE, baseline: "2026-10-06T02:00:00.000Z", attempts: 0, state: "pending", enabled: true },
+    ],
+  }));
+  const workspaceFailOnce = new Set(["w1", "w2"]);
+  let currentWorkspaceError: Error | undefined;
+  let activeAgent: string | null = null;
+  const { api, resumer, sent } = await setup({
+    w1: { provider: "omp", workspaceId: "wks-bg" },
+    w2: { provider: "omp", workspaceId: "wks-bg" },
+  }, {
+    backgroundWorkspaces: ["wks-bg"],
+    readSettings: async () => ({ ...DEFAULT_PROVIDER_SETTINGS }),
+    duringAgentRefresh: async (agentId) => { activeAgent = agentId; },
+    duringWorkspaceRead: async () => {
+      if (activeAgent && workspaceFailOnce.delete(activeAgent)) throw new Error("transient workspace failure");
+      if (currentWorkspaceError) throw currentWorkspaceError;
+    },
+    readSubscription: async () => ({ auth: "subscription", status: "ready", identity: "account" }),
+  });
+
+  // Manual Resume now: Step 2 workspace read fails (fallback false), Step 11 retries and sees background.
+  assert.deepEqual(await resumer.resumeNow(api, "w1", await pinOf(store, "w1")), { result: "canceled", reason: "background_off" });
+  assert.deepEqual(sent, []);
+
+  // Automatic due-time tick: same recovery in Step 11.
+  clock = new Date(RESET_DUE);
+  await resumer.tick();
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await recorded(), [
+    "w1 canceled/background_off (manual)",
+    "w2 canceled/background_off",
+  ]);
+});
+
+test("delivery checks Labs after the final provider-settings read before claiming", async () => {
+  let resumeSettings: ResumeSettings = labs;
+  let readSettingsCalls = 0;
+  let flipOnFinalSettingsRead = false;
+  const { api, resumer, sent } = await setup({
+    o1: { provider: "omp", title: "Overload job" },
+  }, {
+    readSettings: async () => {
+      readSettingsCalls += 1;
+      if (flipOnFinalSettingsRead && readSettingsCalls === 2) {
+        resumeSettings = { ...labs, overloadRetry: false };
+      }
+      return DEFAULT_PROVIDER_SETTINGS;
+    },
+    readResumeSettings: async () => resumeSettings,
+    readSubscription: async () => ({ auth: "subscription", status: "ready", identity: "account" }),
+  });
+
+  await resumer.onTurnEnded(turnEnded("o1", "omp", failed(CAPACITY)), api);
+  readSettingsCalls = 0;
+  flipOnFinalSettingsRead = true;
+  assert.deepEqual(await resumer.resumeNow(api, "o1", await pinOf(store, "o1")), { result: "canceled", reason: "overload_off" });
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await recorded(), ["o1 canceled/overload_off (manual)"]);
+});

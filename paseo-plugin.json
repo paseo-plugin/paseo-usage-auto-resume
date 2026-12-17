@@ -1,0 +1,13 @@
+{
+  "id": "usage-auto-resume",
+  "name": "Usage Auto Resume",
+  "description": "Monitor OMP quota and resume Oh My Pi agents after their usage limits reset",
+  "requirements": {
+    "paseo": ">=0.16.0"
+  },
+  "media": [
+    "assets/auto-resume.png",
+    "assets/composer.png",
+    "assets/settings.png"
+  ]
+}

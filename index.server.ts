@@ -1,0 +1,167 @@
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { createChangeFeed, createChangeSubscriptions } from "./server/changes";
+import { createHistoryStore } from "./server/history";
+import { discoverProviders } from "./server/providers";
+import { createResumer } from "./server/resumer";
+import { createJobStore } from "./server/store";
+import { changesSubscription, listHistoryRpc, listProvidersRpc, listScheduledRpc, rescheduleRpc, resumeNowRpc, setAllEnabledRpc, setEnabledRpc, setNoteRpc } from "./shared/rpc";
+import { providerSettings, resumeSettings } from "./shared/settings";
+import { createInsights } from "./server/insights";
+import { fallbackRpc } from "./shared/fallback";
+import { diagnoseRpc, listQuotaRpc, spendCreditRpc } from "./shared/insights";
+import { diagnose } from "./server/diagnostics";
+import { createQuotaAlerts } from "./server/alerts";
+import { createAutoReset, spendSavedReset } from "./server/auto-reset";
+
+const TICK_MS = 30_000;
+const AUTO_RESET_MS = 120_000;
+
+export default function contribute(server: PluginServerContext) {
+  const settings = server.registerSettings(providerSettings);
+  const promptSettings = server.registerSettings(resumeSettings);
+  // The tick reads these on every send; the same failure is reported once, not every time.
+  let resumeError: string | null = null;
+  // Every write to a store pushes a revision, so open screens and composer pills refetch at once.
+  const changes = createChangeFeed();
+  const changeSubscriptions = createChangeSubscriptions(changes);
+  const notifyChange = () => changes.notify();
+  const readSettings = async () => {
+    const current = await settings.read();
+    if (current.status === "ready") return current.values;
+    console.error("[usage-auto-resume] settings unreadable; automatic resumes are waiting", current.error);
+    return null;
+  };
+  const insights = createInsights();
+  const notify = (agentId: string, key: string, body: string) => {
+    void server.notifications?.send({ title: "Auto Resume", body, key, open: { type: "agent", agentId } }).catch(report);
+  };
+  const quotaAlerts = createQuotaAlerts();
+  const resumer = createResumer({
+    store: createJobStore(undefined, notifyChange),
+    history: createHistoryStore({ onChange: notifyChange }),
+    notify,
+    readSettings,
+    // Unreadable values still send the built-in prompt; overload retries wait for them.
+    readResumeSettings: async () => {
+      const current = await promptSettings.read().catch((error: unknown) => ({ status: "invalid" as const, error: String(error) }));
+      if (current.status === "ready") {
+        resumeError = null;
+        return current.values;
+      }
+      if (current.error !== resumeError) {
+        console.error("[usage-auto-resume] resume settings unreadable; sending the built-in prompt, overload retries waiting", current.error);
+      }
+      resumeError = current.error;
+      return null;
+    },
+  });
+  const report = (error: unknown) => console.error("[usage-auto-resume] hook failed", String(error));
+  // The guarded spend sequence is the same for the Spend button and the automatic pass.
+  const spender = { canSpend: resumer.canSpend, resumeNow: resumer.resumeNow, spend: insights.spend };
+  void resumer.recover().catch(report);
+
+  // Turning background resumption on can reveal stops earlier scans skipped, so it rescans.
+  let resumeBackground = false;
+  const onProviderSettings = (current: Awaited<ReturnType<typeof settings.read>>) => {
+    const on = current.status === "ready" && current.values.resumeBackground;
+    const turnedOn = on && !resumeBackground;
+    resumeBackground = on;
+    if (turnedOn) void resumer.scanIfAttached().catch(report);
+    void resumer.reconcileProviders().catch(report);
+  };
+
+  // Hooks return at once: detection reads the agent and usage, which must not hold up the daemon.
+  const stops = [
+    server.addHook("agent.open.before", async ({ request }) => resumer.rememberSession(request)),
+    settings.subscribe(onProviderSettings),
+    promptSettings.subscribe(() => void resumer.reconcileOverload().catch(report)),
+    server.addHook("agent.turn.before", async (event, { paseo }) => {
+      void resumer.attach(paseo);
+      void resumer.onTurnStarted(event.agent, paseo).catch(report);
+    }),
+    server.addHook("agent.turn.after", async (event, { paseo }) => {
+      void resumer.attach(paseo);
+      void resumer.onTurnEnded(event, paseo).catch(report);
+    }),
+    server.addHook("agent.archive.after", async (event, { paseo }) => {
+      void resumer.attach(paseo);
+      void resumer.forget(event.agent.id).catch(report);
+    }),
+    server.addHook("agent.permission.before", async (_event, { paseo }) => void resumer.attach(paseo)),
+    server.addHook("agent.create.after", async (_event, { paseo }) => void resumer.attach(paseo)),
+    server.addHook("agent.close.after", async (_event, { paseo }) => void resumer.attach(paseo)),
+  ];
+  // Live updates: a subscription is told the revision as it opens and after a store write, then refetches.
+  server.handle(changesSubscription, (_input, { paseo, push, signal }) => {
+    void resumer.attach(paseo);
+    changeSubscriptions.listen((revision) => {
+      void push({ revision }).catch((error) => console.error("[usage-auto-resume] could not push a change", String(error)));
+    }, signal);
+  });
+  // Opening the screen also hands over the API, so a restart never waits on agent activity alone.
+  server.handle(listScheduledRpc, async (_input, { paseo }) => {
+    void resumer.attach(paseo);
+    return { jobs: await resumer.listScheduled(paseo) };
+  });
+  server.handle(listHistoryRpc, async (_input, { paseo }) => {
+    void resumer.attach(paseo);
+    return { entries: await resumer.listHistory(paseo) };
+  });
+  server.handle(listProvidersRpc, async (_input, { paseo }) => {
+    void resumer.attach(paseo);
+    return { providers: await discoverProviders(paseo) };
+  });
+  server.handle(setEnabledRpc, async ({ agentId, id, dueAt, enabled }, { paseo }) => {
+    void resumer.attach(paseo);
+    return { changed: await resumer.setEnabled(agentId, { id, dueAt }, enabled) };
+  });
+  server.handle(setAllEnabledRpc, async ({ enabled, jobs }, { paseo }) => {
+    void resumer.attach(paseo);
+    return { changed: await resumer.setAllEnabled(enabled, jobs) };
+  });
+  server.handle(rescheduleRpc, async ({ agentId, id, dueAt, newDueAt }, { paseo }) => {
+    void resumer.attach(paseo);
+    return resumer.reschedule(agentId, { id, dueAt }, newDueAt);
+  });
+  server.handle(setNoteRpc, async ({ agentId, id, note }, { paseo }) => {
+    void resumer.attach(paseo);
+    return resumer.setNote(agentId, { id }, note);
+  });
+  server.handle(resumeNowRpc, async ({ agentId, id, dueAt }, { paseo }) => {
+    void resumer.attach(paseo);
+    return resumer.resumeNow(paseo, agentId, { id, dueAt });
+  });
+  server.handle(diagnoseRpc, (_input, { paseo }) => diagnose(paseo));
+  server.handle(listQuotaRpc, async (input, { paseo }) => {
+    void resumer.attach(paseo);
+    const snapshot = await insights.list(paseo, input);
+    for (const alert of quotaAlerts(snapshot.rows)) {
+      void server.notifications?.send({ ...alert, open: { type: "screen", screenId: "scheduled" } }).catch(report);
+    }
+    return snapshot;
+  });
+  server.handle(spendCreditRpc, async ({ agentId, id, dueAt, credit }, { paseo }) => {
+    return spendSavedReset(spender, paseo, agentId, credit, { id, dueAt });
+  });
+  server.handle(fallbackRpc, (input, { paseo }) => resumer.fallback(paseo, input));
+  const scans = setInterval(() => void resumer.periodicScan().catch(report), 10 * 60_000);
+  const timer = setInterval(() => void resumer.tick().catch(report), TICK_MS);
+  const autoReset = createAutoReset({
+    ...spender,
+    api: resumer.api,
+    list: insights.list,
+    readSettings,
+    pending: resumer.pendingJobs,
+    notify,
+  });
+  const resets = setInterval(() => void autoReset.tick().catch(report), AUTO_RESET_MS);
+
+  return () => {
+    clearInterval(timer);
+    clearInterval(resets);
+    clearInterval(scans);
+    for (const stop of stops) stop();
+    // Subscriptions still open at a plugin stop release their listeners here.
+    changeSubscriptions.clear();
+  };
+}
